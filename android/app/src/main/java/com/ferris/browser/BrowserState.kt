@@ -380,5 +380,18 @@ class BrowserState(val context: Context) {
         }
     }
 
-    fun webViewFor(tab: BrowserTab) = tab.webView ?: pages.create(tab)
+    /**
+     * The WebView for a tab, created on first sight.
+     *
+     * A restored session and a deep link both arrive with a URL but no view, so the
+     * first draw is also the first load.
+     */
+    fun webViewFor(tab: BrowserTab): android.webkit.WebView {
+        tab.webView?.let { return it }
+        val view = pages.create(tab)
+        if (tab.url.isNotBlank() && !PageFactory.isInternal(tab.url)) {
+            view.loadUrl(tab.url, pages.headers())
+        }
+        return view
+    }
 }

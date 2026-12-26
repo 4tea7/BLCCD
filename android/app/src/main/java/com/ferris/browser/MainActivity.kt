@@ -73,7 +73,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        state = BrowserState(applicationContext)
+        // An Activity context matters here: WebView delegates file choosers, JS
+        // dialogs and intents to the context it was built with.
+        state = BrowserState(this)
+        openFromIntent(intent)
 
         onBackPressedDispatcher.addCallback(this) {
             when {
@@ -90,6 +93,24 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent { Root(state) }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openFromIntent(intent)
+    }
+
+    /** Another app asked us to open a link. */
+    private fun openFromIntent(intent: android.content.Intent?) {
+        val data = intent?.data?.toString() ?: return
+        val action = intent.action ?: return
+        if (action != android.content.Intent.ACTION_VIEW && action != android.content.Intent.ACTION_WEB_SEARCH) {
+            return
+        }
+        val query = if (data.startsWith("http")) data else intent.getStringExtra(android.app.SearchManager.QUERY)
+        if (query.isNullOrBlank()) return
+        state.newTab(query)
     }
 
     override fun onPause() {
