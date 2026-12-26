@@ -576,7 +576,43 @@ object RrfCore {
             return out.toString()
         }
 
-        private fun readerText(html: String): String {
+        /// Drop a whole element, contents included. Crude, and honest about it: the
+        /// native core does the real pruning.
+        private fun stripElement(html: String, tag: String): String {
+            val lower = html.lowercase()
+            val out = StringBuilder(html.length)
+            var i = 0
+            while (i < html.length) {
+                val start = lower.indexOf("<$tag", i)
+                if (start < 0) {
+                    out.append(html, i, html.length)
+                    break
+                }
+                val boundary = lower.getOrNull(start + tag.length + 1)
+                val isTag = boundary == null || boundary == '>' || boundary == '/' ||
+                    boundary == ' ' || boundary == '\t' || boundary == '\n' || boundary == '\r'
+                if (!isTag) {
+                    out.append(html, i, start + 1)
+                    i = start + 1
+                    continue
+                }
+                out.append(html, i, start)
+                val close = lower.indexOf("</$tag", start)
+                if (close < 0) {
+                    i = html.length
+                    break
+                }
+                val end = lower.indexOf('>', close)
+                i = if (end < 0) html.length else end + 1
+            }
+            return out.toString()
+        }
+
+        private fun readerText(source: String): String {
+            var html = source
+            for (tag in listOf("script", "style", "noscript", "template", "head", "nav", "aside", "footer", "form")) {
+                html = stripElement(html, tag)
+            }
             val out = StringBuilder()
             var i = 0
             var skipping = false
