@@ -547,7 +547,7 @@ fun SettingsPanel(state: BrowserState, onClose: () -> Unit) {
 fun AboutPanel(state: BrowserState, onClose: () -> Unit) {
     val palette = Pal.current
     Sheet("About", onClose) {
-        Text("RRF Browser 3.0", color = palette.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text("RRF Browser ${RrfCore.version()}", color = palette.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
         Text(
             "RetroRustFrisbee Browser, rebuilt with its core in Blood.",
@@ -555,11 +555,12 @@ fun AboutPanel(state: BrowserState, onClose: () -> Unit) {
             fontSize = 11.5.sp,
         )
         Spacer(Modifier.height(10.dp))
-        KeyValue("Core", if (RrfCore.available) "Blood ${RrfCore.version()} (native)" else "Kotlin fallback")
+        KeyValue("Core", if (RrfCore.available) "Blood ${RrfCore.version()} (native)" else "Kotlin fallback (${RrfCore.loadError ?: "no library"})")
         KeyValue("Renderer", "Android System WebView")
         KeyValue("Filter rules", "${state.blocker.listStats.networks} network · ${state.blocker.listStats.cosmetics} cosmetic")
         KeyValue("Built-in trackers", "${RrfCore.trackerRuleCount()}")
         KeyValue("Themes", "${RrfCore.themes().size}")
+        KeyValue("Reader", if (state.active?.reader == true) "on" else "off · :reader")
         KeyValue("Extensions", "${state.extensions.installed().size} installed")
         if (!RrfCore.available) {
             Spacer(Modifier.height(8.dp))

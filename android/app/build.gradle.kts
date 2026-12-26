@@ -13,8 +13,8 @@ android {
         applicationId = "com.ferris.browser"
         minSdk = 28
         targetSdk = 35
-        versionCode = 310
-        versionName = "3.1.0"
+        versionCode = 311
+        versionName = "3.1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
 

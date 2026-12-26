@@ -14,7 +14,7 @@ namespace rrf.core
 //     native side trapped;
 //   * verbs take `\n`-delimited input and answer `\n`-delimited output.
 
-const version_text: str = "3.1.0"
+const version_text: str = "3.1.1"
 
 // --- verbs ------------------------------------------------------------------
 // Kept in one place so the Kotlin constants and these stay obviously paired.

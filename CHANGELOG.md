@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.1.1
+
+- The About panel reports the core's own version instead of a hard-coded string, and
+  says which path is live when the native library is missing. No behaviour change.
+
 ## 3.1.0
 
 Reader mode, decided in Blood.
