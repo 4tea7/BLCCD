@@ -53,6 +53,20 @@ Consequences:
 The cache key is `host|kind|registrable-site`; changing the list or the allowlist clears
 it. A page with 60 subrequests across 12 hosts parses the list twice, not 60 times.
 
+## Reader path
+
+1. `:reader`, the menu row, or the auto rule calls `Reader.open`.
+2. The host asks the WebView for `document.documentElement.outerHTML` and unquotes the
+   JSON string the platform hands back.
+3. Verb 36 returns the article as semantic HTML; verb 37 returns the same article as
+   blocks (used for the auto-mode word count, and available for native rendering).
+4. The host wraps the HTML in a stylesheet derived from the active `Palette` and loads
+   it with `loadDataWithBaseURL(pageUrl, …)`, so relative assets and links still resolve
+   against the real page and the back gesture returns to it.
+
+The core does the part that is hard to get right — deciding what the article is — and
+the host does the part only a host can do: type, colour, scroll, back.
+
 ## State
 
 `BrowserState` is a Compose-friendly holder: `SnapshotStateList<BrowserTab>`, a

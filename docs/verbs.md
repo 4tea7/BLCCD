@@ -46,6 +46,9 @@ too small or the environment is unusable. `versionText()` returns the core versi
 | 33 | `tabs_group` | `url` | group name (registrable host, or `New tab`) |
 | 34 | `session_encode` | `id \t active \t pinned \t url \t title` rows | `rrf.session.v1` + rows |
 | 35 | `session_decode` | session text | rows (or empty when corrupt) |
+| 36 | `reader_html` | document HTML | `<article>` in semantic HTML, or empty when nothing reads |
+| 37 | `reader_blocks` | document HTML | `rrf.reader.v1` + `title`/`words`/`minutes`/`nodes`/`blocks` then `kind \t text` |
+| 38 | `reader_debug` | document HTML | the parse tree with the scorer's numbers (diagnostic) |
 
 ## Examples
 
@@ -58,6 +61,17 @@ out: "1\t1\t2"
 in : "https://ads.doubleclick.net/x.js\nscript\nhttps://news.example/\n\n||doubleclick.net^\n"
 out: "block\ntracker"
 ```
+
+Reader mode, verb 37 on a page with a nav sidebar and a cookie banner:
+
+```
+in : "<nav>…</nav><main><p>A flying disc is a wing…</p><h2>Why it curves</h2>…</main>"
+out: "rrf.reader.v1\ntitle\tFrisbee physics & you\nwords\t89\nminutes\t1\nnodes\t47\nblocks\t9\n
+      p\tA flying disc is a wing, not a plate…\nh2\tWhy it curves\n…\npre\tangle = atan2(lift, weight)"
+```
+
+Newlines inside a block are escaped as the two characters `\n`, so one line is always
+one record.
 
 A dangerous download:
 
