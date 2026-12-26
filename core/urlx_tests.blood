@@ -1,0 +1,82 @@
+namespace rrf.urlx.tests
+
+test "parses a normal address" {
+    let u = rrf.urlx.parse("https://user:pw@www.Example.COM:8443/a/b?q=1&r=2#frag")?
+    assert u.scheme == "https"
+    assert u.userinfo == "user:pw"
+    assert u.host == "www.example.com"
+    assert u.port == "8443"
+    assert u.path == "/a/b"
+    assert u.query == "q=1&r=2"
+    assert u.fragment == "frag"
+}
+
+test "bare hosts get https, local hosts get http" {
+    assert rrf.urlx.normalise("example.com")? == "https://example.com/"
+    assert rrf.urlx.normalise("example.com/x")? == "https://example.com/x"
+    assert rrf.urlx.normalise("localhost:8080")? == "http://localhost:8080/"
+    assert rrf.urlx.normalise("192.168.0.10:3000/app")? == "http://192.168.0.10:3000/app"
+    assert rrf.urlx.normalise("nas.local")? == "http://nas.local/"
+}
+
+test "default ports are dropped, explicit ones kept" {
+    assert rrf.urlx.normalise("https://example.com:443/")? == "https://example.com/"
+    assert rrf.urlx.normalise("http://example.com:80/")? == "http://example.com/"
+    assert rrf.urlx.normalise("https://example.com:8443/")? == "https://example.com:8443/"
+}
+
+test "opaque urls survive untouched" {
+    assert rrf.urlx.normalise("about:blank")? == "about:blank"
+    assert rrf.urlx.normalise("data:text/html,hi")? == "data:text/html,hi"
+    assert rrf.urlx.normalise("mailto:a@b.c")? == "mailto:a@b.c"
+}
+
+test "origins" {
+    assert rrf.urlx.origin("https://www.example.com:443/a?b")? == "https://www.example.com"
+    assert rrf.urlx.origin("http://localhost:8080/x")? == "http://localhost:8080"
+    assert rrf.urlx.origin("https://example.com:8443/")? == "https://example.com:8443"
+}
+
+test "registrable domains respect two-level suffixes" {
+    assert rrf.urlx.registrable("news.ycombinator.com") == "ycombinator.com"
+    assert rrf.urlx.registrable("a.b.example.co.uk") == "example.co.uk"
+    assert rrf.urlx.registrable("example.com") == "example.com"
+    assert rrf.urlx.registrable("user.github.io") == "user.github.io"
+    assert rrf.urlx.registrable("192.168.0.1") == "192.168.0.1"
+    assert rrf.urlx.registrable("localhost") == "localhost"
+}
+
+test "favicons and cleartext" {
+    assert rrf.urlx.favicon("https://example.com/deep/path")? == "https://example.com/favicon.ico"
+    assert rrf.urlx.is_cleartext_public("http://example.com")?
+    assert !rrf.urlx.is_cleartext_public("https://example.com")?
+    assert !rrf.urlx.is_cleartext_public("http://localhost:8080")?
+    assert !rrf.urlx.is_cleartext_public("http://192.168.1.5")?
+}
+
+test "local host detection" {
+    assert rrf.urlx.is_local_host("localhost")
+    assert rrf.urlx.is_local_host("127.0.0.1")
+    assert rrf.urlx.is_local_host("printer.local")
+    assert rrf.urlx.is_local_host("172.20.0.5")
+    assert !rrf.urlx.is_local_host("172.32.0.5")
+    assert !rrf.urlx.is_local_host("example.com")
+}
+
+test "wire format carries the derived facts" {
+    let wire = rrf.urlx.wire("https://www.example.co.uk/a?b=1")?
+    let lines = wire.split("\n")
+    assert lines[0] == "https"
+    assert lines[1] == "www.example.co.uk"
+    assert lines[6] == "https://www.example.co.uk"
+    assert lines[7] == "example.co.uk"
+    assert lines[8] == "https://www.example.co.uk/favicon.ico"
+    assert !lines[9].contains("cleartext")
+    assert rrf.urlx.wire("http://example.com")?.contains("cleartext")
+}
+
+test "loadable schemes" {
+    assert rrf.urlx.is_loadable("https://example.com")?
+    assert rrf.urlx.is_loadable("about:blank")?
+    assert !rrf.urlx.is_loadable("nonsense")?
+}

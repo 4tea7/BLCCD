@@ -1,0 +1,322 @@
+namespace rrf.core
+
+// The JNI surface. Kotlin's `com.ferris.browser.core.RrfCore` declares two
+// `external fun`s; everything else is a verb on `dispatch`.
+//
+// One entry point instead of thirty is a deliberate choice: the ABI is a syscall
+// table, so adding a capability never risks a symbol-name mismatch crashing the
+// app, and the whole surface is testable from Blood with no JVM at all.
+//
+// Shapes:
+//   * strings cross as UTF-8 byte arrays, written into a caller-owned buffer, so
+//     the JVM owns every allocation and the core never calls malloc;
+//   * a negative return means "did not fit" (-1) or "malformed" (-2); 0 means the
+//     native side trapped;
+//   * verbs take `\n`-delimited input and answer `\n`-delimited output.
+
+const version_text: str = "3.0.0"
+
+// --- verbs ------------------------------------------------------------------
+// Kept in one place so the Kotlin constants and these stay obviously paired.
+
+const verb_url_wire: i32 = 1
+const verb_url_normalise: i32 = 2
+const verb_url_resolve: i32 = 3
+const verb_omnibox_classify: i32 = 4
+const verb_omnibox_display: i32 = 5
+const verb_search_engines: i32 = 6
+const verb_filter_compile: i32 = 7
+const verb_filter_decide: i32 = 8
+const verb_net_decide: i32 = 9
+const verb_net_cosmetic: i32 = 10
+const verb_net_rule_count: i32 = 11
+const verb_safety_wire: i32 = 12
+const verb_safety_name: i32 = 13
+const verb_ext_validate: i32 = 14
+const verb_ext_summary: i32 = 15
+const verb_ext_match: i32 = 16
+const verb_ext_inject: i32 = 17
+const verb_store_install: i32 = 18
+const verb_store_id: i32 = 19
+const verb_theme_list: i32 = 20
+const verb_theme_derive: i32 = 21
+const verb_theme_dominant: i32 = 22
+const verb_settings_default: i32 = 23
+const verb_settings_parse: i32 = 24
+const verb_settings_get: i32 = 25
+const verb_history_suggest: i32 = 26
+const verb_history_record: i32 = 27
+const verb_history_top: i32 = 28
+const verb_history_prune: i32 = 29
+const verb_bookmarks_html: i32 = 30
+const verb_tabs_next: i32 = 31
+const verb_tabs_after_close: i32 = 32
+const verb_tabs_group: i32 = 33
+const verb_session_encode: i32 = 34
+const verb_session_decode: i32 = 35
+
+// --- raw JNI helpers --------------------------------------------------------
+
+fn read_array(env: jni.JniEnv, arr_raw: u64) -> Vec<u8> needs { std.Unsafe, jni.JniCall }
+    fails { jni.JniError } {
+    let arr = jni.JByteArray.from_raw(arr_raw)
+    let len = jni.get_array_length(env, arr)?
+    if len <= 0 {
+        return Vec.new<u8>()
+    }
+    let n = len.to_u64()
+    let buf = Vec.filled<u8>(n, move 0)
+    jni.get_byte_array_region(env, arr, 0, mut buf.items.slice_mut(0, n))?
+    buf
+}
+
+fn read_text(env: jni.JniEnv, arr_raw: u64) -> str needs { std.Unsafe, jni.JniCall }
+    fails { jni.JniError, std.Malformed } {
+    if arr_raw == 0 {
+        return ""
+    }
+    let bytes = read_array(env, arr_raw)?
+    if bytes.len() == 0 {
+        return ""
+    }
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+/// Copy `data` into the caller's array; byte count, or -1 when it does not fit.
+fn write_array(env: jni.JniEnv, arr_raw: u64, data: [u8]) -> i32 needs { std.Unsafe, jni.JniCall }
+    fails { jni.JniError } {
+    let arr = jni.JByteArray.from_raw(arr_raw)
+    let cap = jni.get_array_length(env, arr)?
+    if cap < 0 {
+        return -1
+    }
+    let want = data.len()
+    if want > cap.to_u64() {
+        return -1
+    }
+    if want > 0 {
+        jni.set_byte_array_region(env, arr, 0, data)?
+    }
+    want.to_f64().to_i32()
+}
+
+// --- input splitting -------------------------------------------------------
+
+/// The first line of `input` and everything after it.
+fn take_line(input: str) -> (str, str) {
+    match rrf.text.first_index_of(input, 10) {
+        .Some(at) => (input[0..at].clone(), input[at + 1..].clone()),
+        .None => (input.clone(), "".clone()),
+    }
+}
+
+fn parse_i32_or(text: str, fallback: i32) -> i32 {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0 {
+        return fallback
+    }
+    try { std.num.parse_i32(trimmed)? } catch { _ => fallback }
+}
+
+fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0 {
+        return fallback
+    }
+    try { std.num.parse_u64(trimmed)? } catch { _ => fallback }
+}
+
+fn flag(text: str) -> bool {
+    std.text.trim(text) == "1" || rrf.util.lower(std.text.trim(text)) == "on"
+}
+
+// --- the verb table --------------------------------------------------------
+
+fn dispatch_impl(verb: i32, input: str) -> str fails { std.Malformed, std.NotFound } {
+    if verb == verb_url_wire {
+        return rrf.urlx.wire(input)?
+    }
+    if verb == verb_url_normalise {
+        return rrf.urlx.normalise(input)?
+    }
+    if verb == verb_url_resolve {
+        let (text, template) = take_line(input)
+        return rrf.omnibox.resolve(text, template)?
+    }
+    if verb == verb_omnibox_classify {
+        return rrf.omnibox.wire(rrf.omnibox.classify(input)?)?
+    }
+    if verb == verb_omnibox_display {
+        return rrf.omnibox.display_for(input)?
+    }
+    if verb == verb_search_engines {
+        return rrf.omnibox.engines_wire()?
+    }
+    if verb == verb_filter_compile {
+        let set = rrf.filter.parse_list(input)?
+        return rrf.filter.wire(set)
+    }
+    if verb == verb_filter_decide {
+        // url \n kind \n document_url \n <list text>
+        let (url, rest1) = take_line(input)
+        let (kind, rest2) = take_line(rest1)
+        let (document, list) = take_line(rest2)
+        let set = rrf.filter.parse_list(list)?
+        let action = rrf.filter.decide(set, url, kind, rrf.urlx.host_of_lossy(document))?
+        return match action {
+            .Block => "block",
+            .Allow => "allow",
+            .Hide => "hide",
+            _ => "none",
+        }
+    }
+    if verb == verb_net_decide {
+        // url \n kind \n document_url \n allowlist(|-separated) \n <list text>
+        let (url, rest1) = take_line(input)
+        let (kind, rest2) = take_line(rest1)
+        let (document, rest3) = take_line(rest2)
+        let (allowlist_text, list) = take_line(rest3)
+        let set = rrf.filter.parse_list(list)?
+        let allowlist = allowlist_text.split("|")
+        return rrf.net.wire(rrf.net.decide(set, allowlist.view_of(), url, kind, document)?)
+    }
+    if verb == verb_net_cosmetic {
+        let (document, list) = take_line(input)
+        let set = rrf.filter.parse_list(list)?
+        return rrf.net.cosmetic_css(set, document)?
+    }
+    if verb == verb_net_rule_count {
+        return "${rrf.net.builtin_count()}"
+    }
+    if verb == verb_safety_wire {
+        return rrf.safety.wire(input, "download")?
+    }
+    if verb == verb_safety_name {
+        return rrf.safety.download_name(input, "download")?
+    }
+    if verb == verb_ext_validate {
+        return rrf.ext.validation_wire(rrf.ext.validate(rrf.ext.manifest_from_wire(input)?)?)
+    }
+    if verb == verb_ext_summary {
+        return rrf.ext.summary(rrf.ext.manifest_from_wire(input)?)?
+    }
+    if verb == verb_ext_match {
+        let (pattern, url) = take_line(input)
+        let hit = rrf.ext.match_pattern(pattern, url)?
+        return if hit { "1" } else { "0" }
+    }
+    if verb == verb_ext_inject {
+        let (url, manifests) = take_line(input)
+        return rrf.ext.injections(url, manifests)?
+    }
+    if verb == verb_store_install {
+        let (link, prodversion) = take_line(input)
+        return rrf.store.install_wire(link, prodversion)?
+    }
+    if verb == verb_store_id {
+        return rrf.store.id_from_url(input)?
+    }
+    if verb == verb_theme_list {
+        return rrf.themes.list_wire()?
+    }
+    if verb == verb_theme_derive {
+        let (seed, dark_flag) = take_line(input)
+        return rrf.themes.derive(seed, flag(dark_flag))
+    }
+    if verb == verb_theme_dominant {
+        return rrf.themes.dominant(input)
+    }
+    if verb == verb_settings_default {
+        return rrf.settings.default_wire()?
+    }
+    if verb == verb_settings_parse {
+        return rrf.settings.wire(rrf.settings.parse(input)?)?
+    }
+    if verb == verb_settings_get {
+        let (key, settings) = take_line(input)
+        return rrf.settings.get(settings, key)?
+    }
+    if verb == verb_history_suggest {
+        // query \n now \n limit \n <entries>
+        let (query, rest1) = take_line(input)
+        let (now_text, rest2) = take_line(rest1)
+        let (limit_text, entries) = take_line(rest2)
+        return rrf.history.suggest(entries, query, parse_u64_or(now_text, 0u64), parse_i32_or(limit_text, 6))?
+    }
+    if verb == verb_history_record {
+        let (url, rest) = take_line(input)
+        let (title, rest2) = take_line(rest)
+        let (stamp, visits) = take_line(rest2)
+        return rrf.history.record_line(url, title, parse_u64_or(stamp, 0u64), parse_u64_or(visits, 1u64).to_f64().to_u32())?
+    }
+    if verb == verb_history_top {
+        let (limit_text, entries) = take_line(input)
+        return rrf.history.top_sites(entries, parse_i32_or(limit_text, 8))?
+    }
+    if verb == verb_history_prune {
+        let (cutoff_text, rest) = take_line(input)
+        let (keep_text, entries) = take_line(rest)
+        return rrf.history.prune(entries, parse_u64_or(cutoff_text, 0u64), parse_i32_or(keep_text, 500))?
+    }
+    if verb == verb_bookmarks_html {
+        return rrf.history.bookmarks_html(input)?
+    }
+    if verb == verb_tabs_next {
+        let (count, rest) = take_line(input)
+        let (active, step) = take_line(rest)
+        return "${rrf.tabs.next_index(parse_i32_or(count, 1), parse_i32_or(active, 0), parse_i32_or(step, 1))}"
+    }
+    if verb == verb_tabs_after_close {
+        let (count, rest) = take_line(input)
+        let (closed, active) = take_line(rest)
+        return "${rrf.tabs.after_close(parse_i32_or(count, 1), parse_i32_or(closed, 0), parse_i32_or(active, 0))}"
+    }
+    if verb == verb_tabs_group {
+        return rrf.tabs.group_for(input)?
+    }
+    if verb == verb_session_encode {
+        return rrf.tabs.session_encode(input)?
+    }
+    if verb == verb_session_decode {
+        return rrf.tabs.session_decode(input)?
+    }
+    ""
+}
+
+// --- exports ---------------------------------------------------------------
+
+@export("Java_com_ferris_browser_core_RrfCore_dispatch")
+pub fn dispatch(env_raw: u64, _cls_raw: u64, verb: i32, in_raw: u64, out_raw: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { jni.JniCall } {
+            let env = jni.JniEnv.from_raw(env_raw)
+            if jni.JniEnv.is_null(env) {
+                return -1
+            }
+            let input = match try { read_text(env, in_raw)? } catch { _ => "".clone() } {
+                text => text,
+            }
+            let output = match try { dispatch_impl(verb, input)? } catch { _ => "\u{2}malformed".clone() } {
+                text => text,
+            }
+            match try { write_array(env, out_raw, std.bytes.of_str(output).view_of())? } catch { _ => -1 } {
+                written => written,
+            }
+        }
+    }
+}
+
+@export("Java_com_ferris_browser_core_RrfCore_versionText")
+pub fn version_jni(env_raw: u64, _cls_raw: u64, out_raw: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { jni.JniCall } {
+            let env = jni.JniEnv.from_raw(env_raw)
+            if jni.JniEnv.is_null(env) {
+                return -1
+            }
+            match try { write_array(env, out_raw, std.bytes.of_str(version_text).view_of())? } catch { _ => -1 } {
+                written => written,
+            }
+        }
+    }
+}

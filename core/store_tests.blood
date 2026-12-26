@@ -1,0 +1,36 @@
+namespace rrf.store.tests
+
+test "extension ids are 32 letters a-p" {
+    assert rrf.store.is_extension_id("abcdefghijklmnopabcdefghijklmnop")
+    assert !rrf.store.is_extension_id("abcdefghijklmnopabcdefghijklmno")
+    assert !rrf.store.is_extension_id("abcdefghijklmnopabcdefghijklmnoq")
+    assert !rrf.store.is_extension_id("ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP")
+}
+
+test "store links and bare ids both resolve" {
+    let id = "abcdefghijklmnopabcdefghijklmnop"
+    assert rrf.store.id_from_url(id) ? == id
+    assert rrf.store.id_from_url("https://chromewebstore.google.com/detail/reading-list/${id}") ? == id
+    assert rrf.store.id_from_url("https://chrome.google.com/webstore/detail/reading-list/${id}?hl=en") ? == id
+    assert rrf.store.id_from_url("https://example.com/not-an-extension") ? == ""
+}
+
+test "crx url asks the update service for crx3" {
+    let id = "abcdefghijklmnopabcdefghijklmnop"
+    let url = rrf.store.crx_url(id, "126.0.0.0") ?
+    assert url.starts_with("https://clients2.google.com/service/update2/crx?")
+    assert url.contains("redirect")
+    assert url.contains("acceptformat=crx2,crx3")
+    assert url.contains("prodversion=126.0.0.0")
+    assert url.contains("id%3D${id}%26uc")
+    assert rrf.store.crx_url("bad", "126") ? == ""
+}
+
+test "install wire reports the id, the crx and the store page" {
+    let wire = rrf.store.install_wire("https://chromewebstore.google.com/detail/x/abcdefghijklmnopabcdefghijklmnop", "") ?
+    let lines = wire.split("\n")
+    assert lines[0] == "abcdefghijklmnopabcdefghijklmnop"
+    assert lines[1].starts_with("https://clients2.google.com/")
+    assert lines[2].starts_with("https://chromewebstore.google.com/detail/")
+    assert rrf.store.install_wire("nonsense", "") ?.starts_with("error")
+}

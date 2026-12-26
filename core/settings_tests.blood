@@ -1,0 +1,40 @@
+namespace rrf.settings.tests
+
+test "defaults are complete" {
+    let wire = rrf.settings.default_wire() ?
+    assert wire.contains("search_template=https://duckduckgo.com/?q=%s")
+    assert wire.contains("theme=aero")
+    assert wire.contains("blocking=on")
+    assert rrf.settings.get(wire, "max_tabs") ? == "12"
+}
+
+test "unknown keys are dropped and known ones are kept" {
+    let parsed = rrf.settings.wire(rrf.settings.parse("blocking=off\nnonsense=1\nfont_scale=120")?) ?
+    assert rrf.settings.get(parsed, "blocking") ? == "off"
+    assert rrf.settings.get(parsed, "font_scale") ? == "120"
+    assert !parsed.contains("nonsense")
+}
+
+test "values are validated, not trusted" {
+    let parsed = rrf.settings.wire(rrf.settings.parse("search_template=http://evil.example/?q=%s\ntheme=nonexistent\nmax_tabs=9999\nfont_scale=abc\ndesktop_ua=yes")?) ?
+    // A search template must be https and keep %s.
+    assert rrf.settings.get(parsed, "search_template") ? == "https://duckduckgo.com/?q=%s"
+    assert rrf.settings.get(parsed, "theme") ? == "aero"
+    assert rrf.settings.get(parsed, "max_tabs") ? == "64"
+    assert rrf.settings.get(parsed, "font_scale") ? == "100"
+    assert rrf.settings.get(parsed, "desktop_ua") ? == "on"
+}
+
+test "booleans normalise" {
+    let parsed = rrf.settings.wire(rrf.settings.parse("blocking=false\nimages=0\ndo_not_track=OFF")?) ?
+    assert rrf.settings.get(parsed, "blocking") ? == "off"
+    assert rrf.settings.get(parsed, "images") ? == "off"
+    assert rrf.settings.get(parsed, "do_not_track") ? == "off"
+    assert !rrf.settings.is_on(parsed, "blocking") ?
+    assert rrf.settings.is_on(parsed, "https_first") ?
+}
+
+test "homepage is normalised" {
+    let parsed = rrf.settings.wire(rrf.settings.parse("homepage=example.com")?) ?
+    assert rrf.settings.get(parsed, "homepage") ? == "https://example.com/"
+}

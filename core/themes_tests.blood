@@ -1,0 +1,48 @@
+namespace rrf.themes.tests
+
+test "the catalogue is complete and unique" {
+    let wire = rrf.themes.list_wire() ?
+    let lines = wire.split("\n")
+    assert lines.len() >= 8
+    for i in 0..lines.len() {
+        let fields = lines[i].split("\t")
+        assert fields.len() == 11
+        assert fields[2].len() == 6
+    }
+    assert rrf.themes.exists("aero")
+    assert rrf.themes.exists("windows_98")
+    assert !rrf.themes.exists("nonexistent")
+}
+
+test "unknown themes fall back to the default" {
+    assert rrf.themes.find("nope").id == rrf.themes.default_id()
+    assert rrf.themes.find("PS2").id == "ps2"
+}
+
+test "derived palettes are self-consistent" {
+    let dark = rrf.themes.derive("2F8FD8", true)
+    let lines = dark.split("\n")
+    assert lines.len() == 7
+    assert lines[0] == "accent=2F8FD8"
+    assert dark.contains("dark=1")
+    let light = rrf.themes.derive("F24D3D", false)
+    assert light.contains("dark=0")
+    // A light palette's text must be darker than its background.
+    let bg = rrf.settings.get(light, "background")?
+    let fg = rrf.settings.get(light, "text")?
+    assert rrf.themes.luminance(fg) < rrf.themes.luminance(bg)
+    let dark_bg = rrf.settings.get(dark, "background")?
+    let dark_fg = rrf.settings.get(dark, "text")?
+    assert rrf.themes.luminance(dark_fg) > rrf.themes.luminance(dark_bg)
+}
+
+test "dominant colour averages samples" {
+    assert rrf.themes.dominant("000000;FFFFFF").len() == 6
+    assert rrf.themes.dominant("FF0000;FF0000") == "FF0000"
+    assert rrf.themes.dominant("") == "2F8FD8"
+}
+
+test "contrast text flips on light backgrounds" {
+    assert rrf.themes.contrast_text("FFFFFF") == "101418"
+    assert rrf.themes.contrast_text("000000") == "F7FAFC"
+}

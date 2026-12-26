@@ -1,0 +1,133 @@
+name: Android CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  core:
+    name: Blood core (check + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: blood --version
+        run: blood --version
+
+      - name: blood check
+        working-directory: core
+        run: blood check
+
+      # The VM engine needs no Clang, so the language suite runs before anything heavy.
+      - name: blood test
+        working-directory: core
+        run: blood test --engine vm
+
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    needs: [core]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Clang + lld (Blood's native backend)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install SDK packages & NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" | tail -3
+
+      - name: Build the Blood core for android-arm64
+        run: ./scripts/build-core.sh
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11'
+
+      - name: Generate Gradle wrapper
+        working-directory: android
+        run: gradle wrapper --gradle-version 8.11
+
+      - name: JVM unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Assemble debug + signed release
+        working-directory: android
+        run: ./gradlew assembleDebug assembleRelease --no-daemon --stacktrace
+
+      - name: Verify release signature
+        run: |
+          set -e
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | tail -1)
+          "$BT/apksigner" verify --print-certs "$APK" | head -4
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          V=$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts | head -1)
+          cp android/app/build/outputs/apk/release/*.apk "dist/RRF-Browser-$V-arm64-v8a.apk"
+          cp android/app/build/outputs/apk/debug/*.apk "dist/RRF-Browser-$V-debug.apk"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rrf-apks
+          path: dist/*.apk
+          retention-days: 30
+
+  release:
+    name: Attach APK to release
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rrf-apks
+          path: apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: apk/*.apk
+          generate_release_notes: true
+          body: |
+            **RRF Browser** — RetroRustFrisbee Browser, rebuilt with its core in
+            [Blood](https://github.com/anomalyco/blood).
+
+            Tabs, one omnibox, per-site tracker blocking, bundled manifest-v3
+            extensions with working popups, and ten themes — with URL parsing,
+            filtering, extension policy, ranking and theming decided in native
+            Blood code (`core/`), called over a single JNI verb table.
+
+            Install `RRF-Browser-*-arm64-v8a.apk` (arm64, Android 9+).

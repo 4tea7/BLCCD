@@ -1,0 +1,198 @@
+namespace rrf.themes
+
+// Themes have their own section in RRF, and their own module here: a theme is a
+// palette plus three personality flags, and the panel renders whatever the core
+// says rather than hard-coding colours in Kotlin.
+
+pub struct Theme {
+    pub id: str
+    pub name: str
+    pub accent: str
+    /// Top and bottom of the toolbar gradient.
+    pub background: str
+    pub background_alt: str
+    pub surface: str
+    pub text: str
+    pub muted: str
+    pub dark: bool
+    /// Aero-style translucency: the host draws a blurred backdrop behind chrome.
+    pub glass: bool
+    pub radius: i32
+}
+
+fn theme(
+    id: str,
+    name: str,
+    accent: str,
+    background: str,
+    background_alt: str,
+    surface: str,
+    text: str,
+    muted: str,
+    dark: bool,
+    glass: bool,
+    radius: i32,
+) -> Theme {
+    Theme {
+        id: id.clone(),
+        name: name.clone(),
+        accent: accent.clone(),
+        background: background.clone(),
+        background_alt: background_alt.clone(),
+        surface: surface.clone(),
+        text: text.clone(),
+        muted: muted.clone(),
+        dark: dark,
+        glass: glass,
+        radius: radius,
+    }
+}
+
+pub fn catalogue() -> Vec<Theme> {
+    let out = Vec.with_capacity<Theme>(10)
+    out.push(theme("aero", "Aero Glass", "2F8FD8", "DDEBF7", "B7D3EC", "F4FAFF", "0F2438", "5B7186", false, true, 14))
+    out.push(theme("aero_dark", "Aero Dark", "5FB8F0", "131A22", "0B1118", "1B242E", "E8F1F8", "8FA3B5", true, true, 14))
+    out.push(theme("graffiti", "Graffiti", "F24D3D", "1C1B1F", "2A1E24", "26242B", "F5F1EA", "A79E96", true, false, 4))
+    out.push(theme("windows_98", "Windows 98", "0A246A", "C0C0C0", "A8A8A8", "D4D0C8", "000000", "404040", false, false, 0))
+    out.push(theme("ps2", "PS2", "00C8FF", "04070E", "00030A", "0B1220", "DCE8F5", "6E86A0", true, false, 2))
+    out.push(theme("wii", "Wii", "00A0E9", "FFFFFF", "E8F2FA", "F7FAFD", "1B2733", "6B7A88", false, true, 18))
+    out.push(theme("ocean", "Ocean", "19C3B1", "04303A", "02222B", "06323D", "E4F7F5", "7FA9AE", true, false, 12))
+    out.push(theme("terminal", "Terminal", "37E27A", "05080A", "020405", "0A1014", "C8F5D8", "5F8B72", true, false, 0))
+    out.push(theme("nord", "Nord", "88C0D0", "2E3440", "252A34", "3B4252", "ECEFF4", "9AA5B4", true, false, 10))
+    out.push(theme("solar", "Solar", "FFB000", "1A1206", "120C04", "241A0C", "FFE9C4", "A98A5C", true, false, 8))
+    out
+}
+
+pub fn default_id() -> str {
+    "aero"
+}
+
+pub fn ids() -> Vec<str> {
+    let all = catalogue()
+    let out = Vec.with_capacity<str>(all.len())
+    for i in 0..all.len() {
+        out.push(all[i].id.clone())
+    }
+    out
+}
+
+pub fn exists(id: str) -> bool {
+    let lowered = rrf.util.lower(id)
+    let all = catalogue()
+    for i in 0..all.len() {
+        if all[i].id == lowered {
+            return true
+        }
+    }
+    false
+}
+
+pub fn find(id: str) -> Theme {
+    let lowered = rrf.util.lower(id)
+    let all = catalogue()
+    for i in 0..all.len() {
+        if all[i].id == lowered {
+            return all[i].clone()
+        }
+    }
+    all[0].clone()
+}
+
+/// One `id\tname\taccent\tbg\tbg_alt\tsurface\ttext\tmuted\tdark\tglass\tradius` line
+/// per theme — the whole panel in one call.
+pub fn list_wire() -> str fails { std.Malformed } {
+    let all = catalogue()
+    let out = std.text.with_capacity(2048)
+    for i in 0..all.len() {
+        let t = all[i]
+        if i > 0 {
+            std.text.push(mut out, "\n")
+        }
+        let dark = if t.dark { "1" } else { "0" }
+        let glass = if t.glass { "1" } else { "0" }
+        std.text.push(mut out, "${t.id}\t${t.name}\t${t.accent}\t${t.background}\t${t.background_alt}\t${t.surface}\t${t.text}\t${t.muted}\t${dark}\t${glass}\t${t.radius}")
+    }
+    out
+}
+
+// --- colour maths -----------------------------------------------------------
+
+fn channel(v: u8) -> i32 {
+    v.to_f64().to_i32()
+}
+
+fn to_u8(v: i32) -> u8 {
+    let c = rrf.util.clamp_i32(v, 0, 255)
+    c.to_f64().to_u8()
+}
+
+fn mix_channel(a: i32, b: i32, weight: i32) -> i32 {
+    a + ((b - a) * weight) / 100
+}
+
+/// 0..=255 luminance, weighted the way the eye sees it.
+pub fn luminance(hex: str) -> i32 {
+    let (r, g, b) = rrf.util.parse_rgb_hex(hex)
+    (channel(r) * 30 + channel(g) * 59 + channel(b) * 11) / 100
+}
+
+pub fn contrast_text(hex: str) -> str {
+    if luminance(hex) > 140 {
+        return "101418"
+    }
+    "F7FAFC"
+}
+
+/// A full palette from one seed colour — used for "match the site" theming.
+pub fn derive(seed_hex: str, dark: bool) -> str {
+    let (r, g, b) = rrf.util.parse_rgb_hex(seed_hex)
+    let accent_hex = rrf.util.rgb_hex(r, g, b)
+    let out = std.text.with_capacity(256)
+    if dark {
+        let bg = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 10, 82)), to_u8(mix_channel(channel(g), 12, 82)), to_u8(mix_channel(channel(b), 16, 82)))
+        let bg_alt = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 6, 88)), to_u8(mix_channel(channel(g), 8, 88)), to_u8(mix_channel(channel(b), 10, 88)))
+        let surface = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 18, 74)), to_u8(mix_channel(channel(g), 22, 74)), to_u8(mix_channel(channel(b), 28, 74)))
+        let text = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 235, 86)), to_u8(mix_channel(channel(g), 240, 86)), to_u8(mix_channel(channel(b), 245, 86)))
+        let muted = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 130, 72)), to_u8(mix_channel(channel(g), 142, 72)), to_u8(mix_channel(channel(b), 152, 72)))
+        std.text.push(mut out, "accent=${accent_hex}\nbackground=${bg}\nbackground_alt=${bg_alt}\nsurface=${surface}\ntext=${text}\nmuted=${muted}\ndark=1")
+    } else {
+        let bg = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 246, 84)), to_u8(mix_channel(channel(g), 249, 84)), to_u8(mix_channel(channel(b), 252, 84)))
+        let bg_alt = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 230, 80)), to_u8(mix_channel(channel(g), 238, 80)), to_u8(mix_channel(channel(b), 246, 80)))
+        let surface = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 255, 86)), to_u8(mix_channel(channel(g), 255, 86)), to_u8(mix_channel(channel(b), 255, 86)))
+        let text = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 16, 88)), to_u8(mix_channel(channel(g), 20, 88)), to_u8(mix_channel(channel(b), 24, 88)))
+        let muted = rrf.util.rgb_hex(to_u8(mix_channel(channel(r), 90, 70)), to_u8(mix_channel(channel(g), 102, 70)), to_u8(mix_channel(channel(b), 114, 70)))
+        std.text.push(mut out, "accent=${accent_hex}\nbackground=${bg}\nbackground_alt=${bg_alt}\nsurface=${surface}\ntext=${text}\nmuted=${muted}\ndark=0")
+    }
+    out
+}
+
+/// Dominant colour of a thumbnail, from `;`-separated `RRGGBB` samples.
+/// Averaging in a gamma-ish space keeps a mostly-blue icon from turning grey.
+pub fn dominant(samples: str) -> str {
+    let parts = samples.split(";")
+    let seen: i32 = 0
+    let sr: i32 = 0
+    let sg: i32 = 0
+    let sb: i32 = 0
+    for i in 0..parts.len() {
+        let sample = std.text.trim(parts[i])
+        if sample.len() < 6 {
+            continue
+        }
+        let (r, g, b) = rrf.util.parse_rgb_hex(sample)
+        sr = sr + channel(r) * channel(r)
+        sg = sg + channel(g) * channel(g)
+        sb = sb + channel(b) * channel(b)
+        seen = seen + 1
+    }
+    if seen == 0 {
+        return "2F8FD8"
+    }
+    let mean_r = sr / seen
+    let mean_g = sg / seen
+    let mean_b = sb / seen
+    let r = mean_r.to_f64().sqrt().to_i32()
+    let g = mean_g.to_f64().sqrt().to_i32()
+    let b = mean_b.to_f64().sqrt().to_i32()
+    rrf.util.rgb_hex(to_u8(r), to_u8(g), to_u8(b))
+}

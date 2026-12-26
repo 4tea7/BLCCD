@@ -1,0 +1,81 @@
+! RRF Browser built-in filter list
+! A curated subset in Adblock Plus syntax. Parsed and evaluated by core/filter.blood.
+! Rule shape: ||host^ (host + subdomains), |start anchor, * wildcard, ^ separator,
+! @@ exceptions that outrank blocks, $domain= scoping, $script/$image kind scoping.
+
+! --- ad exchanges -----------------------------------------------------------
+||doubleclick.net^
+||googleadservices.com^
+||googlesyndication.com^$script,image
+||adservice.google.com^
+||moatads.com^
+||adnxs.com^
+||adsrvr.org^
+||rubiconproject.com^
+||pubmatic.com^
+||openx.net^
+||criteo.com^
+||criteo.net^
+||taboola.com^
+||outbrain.com^
+||smartadserver.com^
+||casalemedia.com^
+||adform.net^
+||sharethrough.com^
+||teads.tv^
+||bidswitch.net^
+||turn.com^
+
+! --- analytics --------------------------------------------------------------
+||google-analytics.com^
+||googletagmanager.com^
+||googletagservices.com^
+||scorecardresearch.com^
+||quantserve.com^
+||chartbeat.com^
+||parsely.com^
+||heapanalytics.com^
+||mixpanel.com^
+||segment.io^
+||amplitude.com^
+||hotjar.com^
+||fullstory.com^
+||clarity.ms^
+||statcounter.com^
+
+! --- social widgets ---------------------------------------------------------
+||connect.facebook.net^
+||platform.twitter.com^
+||ads-twitter.com^
+||sc-static.net^
+||ads.linkedin.com^
+
+! --- session replay and fingerprinting --------------------------------------
+||fingerprintjs.com^
+||fpjs.io^
+||mathtag.com^
+||demdex.net^
+||omtrdc.net^
+||rlcdn.com^
+||agkn.com^
+||tapad.com^
+
+! --- path-scoped rules ------------------------------------------------------
+/ads/*/banner
+*/pagead/js/adsbygoogle.js
+||example.com/allowed-path^
+
+! --- exceptions -------------------------------------------------------------
+! A first-party analytics path a site relies on. The core lets exceptions win.
+@@||www.google-analytics.com/collect$domain=friendly.example
+
+! --- cosmetic rules ---------------------------------------------------------
+##.ad-slot
+##.ad-container
+##.advert
+##.adsbygoogle
+##[id^="div-gpt-ad"]
+##[class*="sponsored-post"]
+example.com##.site-specific-promo
+example.com##.newsletter-modal
+news.example##.paywall-overlay

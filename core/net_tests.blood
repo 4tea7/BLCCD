@@ -1,0 +1,57 @@
+namespace rrf.net.tests
+
+fn decision(set: rrf.filter.RuleSet, url: str, kind: str, doc: str, allow: [str]) -> str fails { std.Malformed } {
+    rrf.net.wire(rrf.net.decide(set, allow, url, kind, doc)?)
+}
+
+fn empty_set() -> rrf.filter.RuleSet fails { std.Malformed } {
+    rrf.filter.parse_list("! empty\n")?
+}
+
+test "navigation is never blocked" {
+    let set = rrf.filter.parse_list("||doubleclick.net^\n")?
+    assert decision(set, "https://doubleclick.net/", "document", "https://doubleclick.net/", [])?.starts_with("allow")
+    assert decision(empty_set()?, "https://www.google-analytics.com/x", "main_frame", "https://site.example/", [])?.starts_with("allow")
+}
+
+test "trackers are blocked and counted by reason" {
+    let set = empty_set()?
+    let d = rrf.net.decide(set, [], "https://www.google-analytics.com/collect", "script", "https://site.example/")?
+    assert d.block
+    assert d.reason == "tracker"
+    let filtered = rrf.net.decide(rrf.filter.parse_list("||ads.example^\n")?, [], "https://ads.example/x", "image", "https://site.example/")?
+    assert filtered.block
+    assert filtered.reason == "filter"
+}
+
+test "allowlist beats the built-in list" {
+    let set = empty_set()?
+    let d = rrf.net.decide(set, ["site.example"], "https://www.google-analytics.com/c", "script", "https://shop.site.example/")?
+    assert !d.block
+    assert d.reason == "allowlist"
+    let other = rrf.net.decide(set, ["site.example"], "https://www.google-analytics.com/c", "script", "https://other.example/")?
+    assert other.block
+}
+
+test "exceptions beat both lists" {
+    let set = rrf.filter.parse_list("@@||google-analytics.com^\n")?
+    let d = rrf.net.decide(set, [], "https://www.google-analytics.com/c", "script", "https://site.example/")?
+    assert !d.block
+    assert d.reason == "exception"
+}
+
+test "lookalike hosts are not on the built-in list" {
+    assert !rrf.net.builtin_blocked("notdoubleclick.net")
+    assert !rrf.net.builtin_blocked("doubleclick.net.evil.example")
+    assert !rrf.net.builtin_blocked("example.com")
+    assert rrf.net.builtin_blocked("doubleclick.net")
+    assert rrf.net.builtin_blocked("stats.doubleclick.net:443")
+    assert rrf.net.builtin_blocked("DoubleClick.NET")
+    assert rrf.net.builtin_count() > 50
+}
+
+test "cosmetic css always includes the generic block" {
+    let css = rrf.net.cosmetic_css(empty_set()?, "https://example.com/") ?
+    assert css.contains("adsbygoogle")
+    assert css.contains("display:none!important")
+}

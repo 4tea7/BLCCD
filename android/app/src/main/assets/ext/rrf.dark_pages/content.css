@@ -1,0 +1,11 @@
+html.rrf-dark-pages {
+  filter: invert(0.92) hue-rotate(180deg) !important;
+  background: #101010 !important;
+}
+html.rrf-dark-pages img,
+html.rrf-dark-pages video,
+html.rrf-dark-pages svg,
+html.rrf-dark-pages canvas,
+html.rrf-dark-pages [style*="background-image"] {
+  filter: invert(1) hue-rotate(180deg) !important;
+}

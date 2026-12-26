@@ -1,0 +1,121 @@
+namespace rrf.tabs
+
+// Tab policy. The host owns the WebViews; the ordering rules, the group a new tab
+// belongs to, and the session format live here so they are testable without one.
+
+/// Next tab index when the user swipes/clicks through the strip. Clamps, wraps.
+pub fn next_index(count: i32, active: i32, step: i32) -> i32 {
+    if count <= 0 {
+        return -1
+    }
+    if count == 1 {
+        return 0
+    }
+    let from = rrf.util.clamp_i32(active, 0, count - 1)
+    let raw = from + step
+    let wrapped = ((raw % count) + count) % count
+    wrapped
+}
+
+/// After closing tab `closed`, which tab takes focus? Closing the active tab moves
+/// focus to its left neighbour, matching every browser people already use.
+pub fn after_close(count: i32, closed: i32, active: i32) -> i32 {
+    if count <= 1 {
+        return 0
+    }
+    if active != closed {
+        if closed < active {
+            return active - 1
+        }
+        return active
+    }
+    let next = closed - 1
+    if next < 0 {
+        return 0
+    }
+    if next > count - 2 {
+        return count - 2
+    }
+    next
+}
+
+/// The group a URL belongs to: its registrable domain, so `news.ycombinator.com`
+/// and `ycombinator.com` open as one group.
+pub fn group_for(url: str) -> str fails { std.Malformed } {
+    let host = rrf.urlx.host_of_lossy(url)
+    if host.len() == 0 {
+        return "New tab"
+    }
+    rrf.urlx.registrable(host)
+}
+
+fn session_header() -> str {
+    "rrf.session.v1"
+}
+
+/// `id\tactive\tpinned\turl\ttitle` lines in, canonical session out.
+pub fn session_encode(lines: str) -> str fails { std.Malformed } {
+    let rows = lines.split("\n")
+    let out = std.text.with_capacity(lines.len() + 32)
+    std.text.push(mut out, session_header())
+    let active_seen = false
+    let written: i32 = 0
+    for i in 0..rows.len() {
+        let row = std.text.trim(rows[i])
+        if row.len() == 0 {
+            continue
+        }
+        if written >= 64 {
+            break
+        }
+        let id = rrf.util.field(row, 0)
+        let active = rrf.util.field(row, 1)
+        let pinned = rrf.util.field(row, 2)
+        let url = rrf.util.field(row, 3)
+        let title = rrf.util.field(row, 4)
+        if url.len() == 0 {
+            continue
+        }
+        let marked = if active == "1" && !active_seen {
+            active_seen = true
+            "1".clone()
+        } else {
+            "0".clone()
+        }
+        let pinned_flag = if pinned == "1" { "1".clone() } else { "0".clone() }
+        std.text.push(mut out, "\n${id}\t${marked}\t${pinned_flag}\t${url}\t${title}")
+        written = written + 1
+    }
+    out
+}
+
+/// Session text in, `id\tactive\tpinned\turl\ttitle` lines out (`""` if the header
+/// is missing or unknown).
+pub fn session_decode(text: str) -> str fails { std.Malformed } {
+    let rows = text.split("\n")
+    if rows.len() == 0 {
+        return ""
+    }
+    if std.text.trim(rows[0]) != session_header() {
+        return ""
+    }
+    let out = std.text.with_capacity(text.len())
+    let written: i32 = 0
+    for i in 1..rows.len() {
+        let row = std.text.trim(rows[i])
+        if row.len() == 0 {
+            continue
+        }
+        if written > 0 {
+            std.text.push(mut out, "\n")
+        }
+        std.text.push(mut out, row.clone())
+        written = written + 1
+    }
+    out
+}
+
+/// `count\tactive\tgroup` for the tab strip header.
+pub fn strip_wire(count: i32, active: i32) -> str {
+    "${count}\t${active}"
+}

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Dark Pages",
+  "version": "1.1.0",
+  "description": "Darken sites that never shipped a dark theme. Toggle it from the popup; the setting is remembered per browser, not per site.",
+  "permissions": ["storage"],
+  "host_permissions": ["*://*/*"],
+  "action": { "default_popup": "popup.html", "default_title": "Dark Pages" },
+  "content_scripts": [
+    {
+      "matches": ["*://*/*"],
+      "css": ["content.css"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+namespace rrf.safety
+
+// Load-time safety: what is this link, really, and is it worth an interstitial?
+//
+// Two questions with different answers. Downloads are judged on their file type,
+// navigation on the shape of the URL. Both are advisory — the user is an adult —
+// but the browser should say the sentence out loud before it happens.
+
+pub enum Risk {
+    Safe
+    Warn
+    Dangerous
+}
+
+pub struct Verdict {
+    pub risk: Risk
+    pub reason: str
+}
+
+fn dangerous_extensions() -> Vec<str> {
+    let out = Vec.with_capacity<str>(24)
+    out.push("apk")
+    out.push("apks")
+    out.push("exe")
+    out.push("msi")
+    out.push("bat")
+    out.push("cmd")
+    out.push("com")
+    out.push("scr")
+    out.push("pif")
+    out.push("vbs")
+    out.push("js")
+    out.push("jse")
+    out.push("jar")
+    out.push("dll")
+    out.push("dmg")
+    out.push("pkg")
+    out.push("deb")
+    out.push("rpm")
+    out.push("appimage")
+    out.push("hta")
+    out.push("lnk")
+    out.push("ps1")
+    out.push("sh")
+    out.push("crx")
+    out
+}
+
+/// Installer/executable file types, matched on the last path segment.
+fn risky_extensions() -> Vec<str> {
+    let out = Vec.with_capacity<str>(8)
+    out.push("zip")
+    out.push("rar")
+    out.push("7z")
+    out.push("iso")
+    out.push("img")
+    out.push("torrent")
+    out.push("bin")
+    out.push("xapk")
+    out
+}
+
+/// Last path segment of a URL, without query or fragment.
+pub fn file_name(url: str) -> str fails { std.Malformed } {
+    let u = rrf.urlx.parse(std.text.trim(url))?
+    let path = u.path.clone()
+    if path.len() == 0 {
+        return ""
+    }
+    let slash = rrf.text.last_index_of(path, 47)
+    let segment = match slash {
+        .Some(i) => path[i + 1..].clone(),
+        .None => path.clone(),
+    }
+    rrf.text.percent_decode(segment, false)?
+}
+
+fn extension_of(name: str) -> str {
+    let lowered = rrf.util.lower(name)
+    match rrf.text.last_index_of(lowered, 46) {
+        .Some(dot) => lowered[dot + 1..].clone(),
+        .None => "".clone(),
+    }
+}
+
+/// `"apk"` / `"zip"` / `""` — the extension that decides the download warning.
+pub fn download_extension(url: str) -> str fails { std.Malformed } {
+    extension_of(file_name(url)?)
+}
+
+pub fn is_dangerous_download(url: str) -> bool fails { std.Malformed } {
+    let ext = download_extension(url)?
+    if ext.len() == 0 {
+        return false
+    }
+    let list = dangerous_extensions()
+    for i in 0..list.len() {
+        if list[i] == ext {
+            return true
+        }
+    }
+    false
+}
+
+/// A filename safe to write to shared storage: no separators, no control bytes,
+/// never empty, never a dot file.
+pub fn download_name(url: str, fallback: str) -> str fails { std.Malformed } {
+    let raw = file_name(url)?
+    if raw.len() == 0 || raw == "." || raw == ".." {
+        return fallback.clone()
+    }
+    let src = std.bytes.of_str(raw)
+    let out = std.text.with_capacity(raw.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+            b == 45 || b == 46 || b == 95 || b == 126
+        if ok {
+            std.text.push(mut out, raw[i..i + 1].clone())
+        } else {
+            std.text.push(mut out, "_")
+        }
+    }
+    if out.len() == 0 {
+        return fallback.clone()
+    }
+    if std.text.starts_with(out, ".") {
+        return "_${out}"
+    }
+    out
+}
+
+/// Why this URL deserves a warning ("", when it does not).
+pub fn suspicious_reason(url: str) -> str fails { std.Malformed } {
+    let text = std.text.trim(url)
+    if text.len() == 0 {
+        return ""
+    }
+    let u = rrf.urlx.parse(text)?
+    if u.userinfo.len() > 0 {
+        return "the address contains a fake login block before the real host"
+    }
+    if std.text.starts_with(u.host, "xn--") || std.text.contains(u.host, ".xn--") {
+        return "the host is punycode, which is how lookalike domains hide"
+    }
+    let labels = u.host.split(".")
+    if labels.len() >= 6 {
+        return "the host has an unusual number of subdomains"
+    }
+    if u.scheme == "data" {
+        return "the link is inline data, not a web address"
+    }
+    if u.scheme == "javascript" {
+        return "the link is a script"
+    }
+    ""
+}
+
+pub fn cleartext_warning(url: str) -> str fails { std.Malformed } {
+    if rrf.urlx.is_cleartext_public(url)? {
+        return "this connection is not encrypted"
+    }
+    ""
+}
+
+pub fn verdict(url: str) -> Verdict fails { std.Malformed } {
+    let dangerous = suspicious_reason(url)?
+    if dangerous.len() > 0 {
+        return Verdict { risk: Risk.Dangerous, reason: dangerous }
+    }
+    if is_dangerous_download(url)? {
+        let ext = download_extension(url)?
+        return Verdict { risk: Risk.Dangerous, reason: "this link downloads a .${ext} file, which can install software" }
+    }
+    let ext = download_extension(url)?
+    if ext.len() > 0 {
+        let list = risky_extensions()
+        for i in 0..list.len() {
+            if list[i] == ext {
+                return Verdict { risk: Risk.Warn, reason: "this link downloads a .${ext} archive" }
+            }
+        }
+    }
+    let cleartext = cleartext_warning(url)?
+    if cleartext.len() > 0 {
+        return Verdict { risk: Risk.Warn, reason: cleartext }
+    }
+    Verdict { risk: Risk.Safe, reason: "" }
+}
+
+fn risk_name(r: Risk) -> str {
+    match r {
+        .Dangerous => "dangerous",
+        .Warn => "warn",
+        _ => "safe",
+    }
+}
+
+/// `risk\nreason\nfilename` — everything the download prompt needs.
+pub fn wire(url: str, fallback_name: str) -> str fails { std.Malformed } {
+    let v = verdict(url)?
+    let name = download_name(url, fallback_name)?
+    "${risk_name(v.risk)}\n${v.reason}\n${name}"
+}

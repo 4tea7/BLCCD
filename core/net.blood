@@ -1,0 +1,220 @@
+namespace rrf.net
+
+// The request decision: filter lists first, then the built-in tracker list, then
+// the user's per-site allowlist. The order matters — an exception in a filter list
+// has to be able to beat a built-in rule, or a site the user fixed stays broken.
+
+pub struct Decision {
+    pub block: bool
+    pub reason: str
+}
+
+/// Hosts that are never worth contacting from a page: ad exchanges, analytics,
+/// session recorders, fingerprinters. Matched on label suffixes, so
+/// `ads.example.com.attacker.test` never matches `example.com`.
+fn builtin_hosts() -> Vec<str> {
+    let out = Vec.with_capacity<str>(96)
+    out.push("doubleclick.net")
+    out.push("googleadservices.com")
+    out.push("googlesyndication.com")
+    out.push("google-analytics.com")
+    out.push("googletagmanager.com")
+    out.push("googletagservices.com")
+    out.push("adservice.google.com")
+    out.push("pagead2.googlesyndication.com")
+    out.push("moatads.com")
+    out.push("adnxs.com")
+    out.push("adsrvr.org")
+    out.push("rubiconproject.com")
+    out.push("pubmatic.com")
+    out.push("openx.net")
+    out.push("criteo.com")
+    out.push("criteo.net")
+    out.push("taboola.com")
+    out.push("outbrain.com")
+    out.push("smartadserver.com")
+    out.push("casalemedia.com")
+    out.push("adform.net")
+    out.push("33across.com")
+    out.push("sharethrough.com")
+    out.push("teads.tv")
+    out.push("yieldmo.com")
+    out.push("bidswitch.net")
+    out.push("turn.com")
+    out.push("zeotap.com")
+    out.push("liveintent.com")
+    out.push("adsymptotic.com")
+    out.push("simpli.fi")
+    out.push("scorecardresearch.com")
+    out.push("quantserve.com")
+    out.push("quantcount.com")
+    out.push("chartbeat.com")
+    out.push("chartbeat.net")
+    out.push("parsely.com")
+    out.push("heapanalytics.com")
+    out.push("mixpanel.com")
+    out.push("segment.io")
+    out.push("segment.com")
+    out.push("amplitude.com")
+    out.push("hotjar.com")
+    out.push("hotjar.io")
+    out.push("fullstory.com")
+    out.push("mouseflow.com")
+    out.push("clarity.ms")
+    out.push("newrelic.com")
+    out.push("nr-data.net")
+    out.push("bugsnag.com")
+    out.push("sentry-cdn.com")
+    out.push("statcounter.com")
+    out.push("connect.facebook.net")
+    out.push("platform.twitter.com")
+    out.push("ads-twitter.com")
+    out.push("analytics.twitter.com")
+    out.push("sc-static.net")
+    out.push("ads.linkedin.com")
+    out.push("px.ads.linkedin.com")
+    out.push("bat.bing.com")
+    out.push("fingerprintjs.com")
+    out.push("fpjs.io")
+    out.push("fpapi.io")
+    out.push("agkn.com")
+    out.push("mathtag.com")
+    out.push("demdex.net")
+    out.push("omtrdc.net")
+    out.push("everesttech.net")
+    out.push("rlcdn.com")
+    out.push("liadm.com")
+    out.push("id5-sync.com")
+    out.push("crwdcntrl.net")
+    out.push("bluekai.com")
+    out.push("exelator.com")
+    out.push("tapad.com")
+    out.push("ads.yahoo.com")
+    out.push("analytics.yahoo.com")
+    out.push("gemius.pl")
+    out.push("onelogin.com")
+    out.push("optimizely.com")
+    out.push("monetate.net")
+    out.push("krxd.net")
+    out.push("nest.btstatic.com")
+    out.push("stackadapt.com")
+    out.push("lijit.com")
+    out.push("serving-sys.com")
+    out.push("sizmek.com")
+    out.push("flashtalking.com")
+    out.push("innovid.com")
+    out.push("undertone.com")
+    out.push("vindicosuite.com")
+    out.push("adroll.com")
+    out.push("bing.com/bat.js")
+    out
+}
+
+pub fn builtin_count() -> i32 {
+    builtin_hosts().len().to_f64().to_i32()
+}
+
+fn strip_port(host: str) -> str {
+    match rrf.text.first_index_of(host, 58) {
+        .Some(colon) => host[0..colon].clone(),
+        .None => host.clone(),
+    }
+}
+
+/// Is this host on the built-in list, or a subdomain of one?
+pub fn builtin_blocked(host: str) -> bool {
+    let key = rrf.util.lower(strip_port(host))
+    if key.len() == 0 {
+        return false
+    }
+    let hosts = builtin_hosts()
+    for i in 0..hosts.len() {
+        let rule = hosts[i]
+        if key == rule {
+            return true
+        }
+        if std.text.ends_with(key, ".${rule}") {
+            return true
+        }
+    }
+    false
+}
+
+/// Per-site allowlist: the user said "this site, let it through".
+fn allowlisted(allowlist: [str], document_url: str) -> bool {
+    if allowlist.len() == 0 {
+        return false
+    }
+    let host = rrf.util.lower(rrf.urlx.host_of_lossy(document_url))
+    if host.len() == 0 {
+        return false
+    }
+    let site = rrf.urlx.registrable(host)
+    for i in 0..allowlist.len() {
+        let entry = strip_port(rrf.util.lower(allowlist[i]))
+        if entry.len() == 0 {
+            continue
+        }
+        if entry == host || entry == site {
+            return true
+        }
+        if std.text.ends_with(host, ".${entry}") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn allowed_site(allowlist: [str], document_url: str) -> bool {
+    allowlisted(allowlist, document_url)
+}
+
+/// The whole decision for one subresource request.
+pub fn decide(
+    rules: rrf.filter.RuleSet,
+    allowlist: [str],
+    url: str,
+    kind: str,
+    document_url: str,
+) -> Decision fails { std.Malformed } {
+    // Navigation is never blocked. Blocking the document would look like a
+    // network outage, and a page the user asked for is a page they get.
+    if kind == "document" || kind == "main_frame" {
+        return Decision { block: false, reason: "navigation" }
+    }
+    if allowlisted(allowlist, document_url) {
+        return Decision { block: false, reason: "allowlist" }
+    }
+    let document_host = rrf.urlx.host_of_lossy(document_url)
+    match rrf.filter.decide(rules, url, kind, document_host)? {
+        .Block => return Decision { block: true, reason: "filter" },
+        .Allow => return Decision { block: false, reason: "exception" },
+        _ => (),
+    }
+    let host = rrf.urlx.host_of_lossy(url)
+    if builtin_blocked(host) {
+        return Decision { block: true, reason: "tracker" }
+    }
+    Decision { block: false, reason: "" }
+}
+
+/// `block\nreason` / `allow\nreason`.
+pub fn wire(d: Decision) -> str {
+    if d.block {
+        return "block\n${d.reason}"
+    }
+    "allow\n${d.reason}"
+}
+
+/// Generic cosmetically-hidden elements, applied to every page, plus whatever the
+/// filter list hides for this document.
+pub fn cosmetic_css(rules: rrf.filter.RuleSet, document_url: str) -> str fails { std.Malformed } {
+    let document_host = rrf.urlx.host_of_lossy(document_url)
+    let from_list = rrf.filter.cosmetic_css(rules, document_host)?
+    let base = ".ad-slot,.ad-container,.advert,.adsbygoogle,ins.adsbygoogle,[id^=\"google_ads_iframe\"],[class^=\"ad-slot-\"]"
+    if from_list.len() == 0 {
+        return "${base}{display:none!important}"
+    }
+    // Two rule blocks: the site rules and the generic ones.
+    "${from_list}\n${base}{display:none!important}"
+}

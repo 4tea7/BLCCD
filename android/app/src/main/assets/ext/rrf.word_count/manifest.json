@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Word Count",
+  "version": "1.0.2",
+  "description": "Counts the words on the page you are reading and remembers the last count for the popup.",
+  "permissions": ["storage"],
+  "host_permissions": ["*://*/*"],
+  "action": { "default_popup": "popup.html", "default_title": "Word Count" },
+  "content_scripts": [
+    { "matches": ["*://*/*"], "js": ["content.js"], "run_at": "document_idle" }
+  ]
+}

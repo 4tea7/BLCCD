@@ -1,0 +1,72 @@
+namespace rrf.text.tests
+
+test "percent encoding keeps unreserved bytes and encodes the rest" {
+    assert rrf.text.percent_encode("aZ09-_.~", true) == "aZ09-_.~"
+    assert rrf.text.percent_encode("a b", true) == "a+b"
+    assert rrf.text.percent_encode("a b", false) == "a%20b"
+    assert rrf.text.percent_encode("c++ & rust?", true) == "c%2B%2B+%26+rust%3F"
+    assert rrf.text.percent_encode("ä", true) == "%C3%A4"
+    assert rrf.text.percent_encode("", true) == ""
+}
+
+test "percent decoding undoes both flavours" {
+    assert rrf.text.percent_decode("a+b", true)? == "a b"
+    assert rrf.text.percent_decode("a%20b", false)? == "a b"
+    assert rrf.text.percent_decode("c%2B%2B", false)? == "c++"
+    assert rrf.text.percent_decode("%C3%A4", false)? == "ä"
+    // Malformed escapes survive: a bad URL should still be searchable.
+    assert rrf.text.percent_decode("100%", false)? == "100%"
+    assert rrf.text.percent_decode("%zz", false)? == "%zz"
+}
+
+test "whitespace collapses" {
+    assert rrf.text.collapse_spaces("  a   b \n c ") ? == "a b c"
+    assert rrf.text.collapse_spaces("") ? == ""
+}
+
+test "titles are cut on a boundary and marked" {
+    assert rrf.text.short_title("Hello", 10)? == "Hello"
+    let cut = rrf.text.short_title("one two three four five", 12)?
+    assert cut.ends_with("…")
+    assert cut.len() <= 16
+    assert cut.starts_with("one two")
+    // Byte-safe: cutting a multi-byte sequence must not split it.
+    let wide = rrf.text.truncate_bytes("ääää", 3)
+    assert wide == "ä"
+}
+
+test "display urls drop scheme and www" {
+    assert rrf.text.display_url("https://www.example.com/") ? == "example.com"
+    assert rrf.text.display_url("http://example.com/a/b") ? == "example.com/a/b"
+    assert rrf.text.display_url("https://example.com") ? == "example.com"
+    assert rrf.text.display_url("about:blank") ? == "about:blank"
+    assert rrf.text.pretty_host("WWW.Example.COM") ? == "example.com"
+}
+
+test "slug makes stable ids" {
+    assert rrf.text.slug("Dark Aero") ? == "dark_aero"
+    assert rrf.text.slug("Windows 98") ? == "windows_98"
+    assert rrf.text.slug("PS2") ? == "ps2"
+    assert rrf.text.slug("Aero!") ? == "aero"
+}
+
+fn last_byte(s: str, target: u8) -> i32 {
+    match rrf.text.last_index_of(s, target) {
+        .Some(i) => i.to_f64().to_i32(),
+        .None => -1,
+    }
+}
+
+fn last_text(s: str, needle: str) -> i32 {
+    match rrf.text.last_index_of_str(s, needle) {
+        .Some(i) => i.to_f64().to_i32(),
+        .None => -1,
+    }
+}
+
+test "last index helpers" {
+    assert last_byte("a/b/c", 47) == 3
+    assert last_byte("abc", 47) == -1
+    assert last_text("foo.tar.gz", ".") == 7
+    assert last_text("abc", ".") == -1
+}

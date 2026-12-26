@@ -1,0 +1,178 @@
+namespace rrf.settings
+
+// Settings as a schema, not a bag of strings. The core owns the keys, the defaults
+// and the clamping; the host only stores what comes back.
+
+pub struct Setting {
+    pub key: str
+    pub value: str
+}
+
+fn setting(key: str, value: str) -> Setting {
+    Setting { key: key.clone(), value: value.clone() }
+}
+
+pub fn defaults() -> Vec<Setting> {
+    let out = Vec.with_capacity<Setting>(20)
+    out.push(setting("search_template", rrf.omnibox.default_template()))
+    out.push(setting("homepage", rrf.omnibox.default_homepage()))
+    out.push(setting("theme", rrf.themes.default_id()))
+    out.push(setting("blocking", "on"))
+    out.push(setting("https_first", "on"))
+    out.push(setting("desktop_ua", "off"))
+    out.push(setting("javascript", "on"))
+    out.push(setting("images", "on"))
+    out.push(setting("third_party_cookies", "off"))
+    out.push(setting("do_not_track", "on"))
+    out.push(setting("reader_mode", "off"))
+    out.push(setting("restore_tabs", "on"))
+    out.push(setting("downloads_ask", "on"))
+    out.push(setting("extension_sync", "on"))
+    out.push(setting("block_allowlist", ""))
+    out.push(setting("max_tabs", "12"))
+    out.push(setting("font_scale", "100"))
+    out
+}
+
+pub fn default_wire() -> str fails { std.Malformed } {
+    wire(defaults())?
+}
+
+fn is_known_key(key: str) -> bool {
+    let all = defaults()
+    for i in 0..all.len() {
+        if all[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+fn default_for(key: str) -> str {
+    let all = defaults()
+    for i in 0..all.len() {
+        if all[i].key == key {
+            return all[i].value.clone()
+        }
+    }
+    "".clone()
+}
+
+fn normalise_bool(value: str) -> str {
+    let lowered = rrf.util.lower(value)
+    if lowered == "on" || lowered == "true" || lowered == "1" || lowered == "yes" {
+        return "on"
+    }
+    "off".clone()
+}
+
+fn clamp_number(value: str, low: i32, high: i32, fallback: i32) -> str {
+    let n = rrf.util.parse_bounded(value, high, fallback)
+    let clamped = rrf.util.clamp_i32(n, low, high)
+    "${clamped}"
+}
+
+/// Validate one value against the schema; unknown keys are dropped.
+fn normalise(key: str, value: str) -> str fails { std.Malformed } {
+    if key == "search_template" {
+        let tpl = std.text.trim(value)
+        if std.text.contains(tpl, "%s") && std.text.starts_with(tpl, "https://") {
+            return tpl.clone()
+        }
+        return default_for("search_template")
+    }
+    if key == "homepage" {
+        let url = std.text.trim(value)
+        if url.len() == 0 {
+            return default_for("homepage")
+        }
+        let normalised = match try { rrf.urlx.normalise(url)? } catch { _ => "".clone() } {
+            value => value,
+        }
+        if normalised.len() == 0 {
+            return default_for("homepage")
+        }
+        return normalised
+    }
+    if key == "theme" {
+        if rrf.themes.exists(value) {
+            return rrf.util.lower(value)
+        }
+        return rrf.themes.default_id()
+    }
+    if key == "max_tabs" {
+        return clamp_number(value, 1, 64, 12)
+    }
+    if key == "font_scale" {
+        return clamp_number(value, 70, 160, 100)
+    }
+    if key == "block_allowlist" {
+        return rrf.util.lower(std.text.trim(value))
+    }
+    return normalise_bool(value)
+}
+
+pub fn parse(text: str) -> Vec<Setting> fails { std.Malformed } {
+    let merged = Vec.with_capacity<Setting>(20)
+    let defaults_all = defaults()
+    for i in 0..defaults_all.len() {
+        merged.push(defaults_all[i].clone())
+    }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        if line.len() == 0 {
+            continue
+        }
+        match rrf.text.first_index_of(line, 61) {
+            .Some(eq) => {
+                let key = rrf.util.lower(std.text.trim(line[0..eq].clone()))
+                let raw = std.text.trim(line[eq + 1..].clone())
+                if !is_known_key(key) {
+                    continue
+                }
+                let value = normalise(key.clone(), raw)?
+                for j in 0..merged.len() {
+                    if merged[j].key == key {
+                        merged[j].value = value.clone()
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    merged
+}
+
+pub fn wire(list: Vec<Setting>) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(512)
+    for i in 0..list.len() {
+        if i > 0 {
+            std.text.push(mut out, "\n")
+        }
+        std.text.push(mut out, "${list[i].key}=${list[i].value}")
+    }
+    out
+}
+
+/// Read one key out of a settings wire, falling back to the schema default.
+pub fn get(text: str, key: str) -> str fails { std.Malformed } {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        match rrf.text.first_index_of(line, 61) {
+            .Some(eq) => {
+                if rrf.util.lower(line[0..eq].clone()) == rrf.util.lower(key) {
+                    return std.text.trim(line[eq + 1..].clone())
+                }
+            }
+            .None => (),
+        }
+    }
+    default_for(key)
+}
+
+/// Settings that change how a page is rendered become one CSS/UA fact.
+pub fn is_on(text: str, key: str) -> bool fails { std.Malformed } {
+    get(text, key)? == "on"
+}

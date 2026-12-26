@@ -1,0 +1,39 @@
+namespace rrf.tabs.tests
+
+test "cycling wraps in both directions" {
+    assert rrf.tabs.next_index(3, 0, 1) == 1
+    assert rrf.tabs.next_index(3, 2, 1) == 0
+    assert rrf.tabs.next_index(3, 0, -1) == 2
+    assert rrf.tabs.next_index(1, 0, 1) == 0
+    assert rrf.tabs.next_index(0, 0, 1) == -1
+}
+
+test "closing keeps focus sensible" {
+    // Closing the active tab moves left.
+    assert rrf.tabs.after_close(3, 2, 2) == 1
+    // Closing the first active tab lands on the new first tab.
+    assert rrf.tabs.after_close(3, 0, 0) == 0
+    // Closing a tab to the left shifts the active index down.
+    assert rrf.tabs.after_close(3, 0, 2) == 1
+    // Closing a tab to the right leaves it alone.
+    assert rrf.tabs.after_close(3, 2, 0) == 0
+}
+
+test "groups are registrable domains" {
+    assert rrf.tabs.group_for("https://news.ycombinator.com/item?id=1") ? == "ycombinator.com"
+    assert rrf.tabs.group_for("about:blank") ? == "New tab"
+}
+
+test "sessions round-trip and keep one active tab" {
+    let rows = "1\t1\t0\thttps://a.example/\tA\n2\t1\t1\thttps://b.example/\tB\n3\t0\t0\t\t"
+    let encoded = rrf.tabs.session_encode(rows) ?
+    assert encoded.starts_with("rrf.session.v1\n")
+    let lines = encoded.split("\n")
+    assert lines.len() == 3
+    assert lines[1].starts_with("1\t1\t0\t")
+    // A second `active` flag is demoted, and rows without a URL are dropped.
+    assert lines[2].starts_with("2\t0\t1\t")
+    let decoded = rrf.tabs.session_decode(encoded) ?
+    assert decoded.split("\n").len() == 2
+    assert rrf.tabs.session_decode("garbage\n1\t1\t0\thttps://x/\tX") ? == ""
+}

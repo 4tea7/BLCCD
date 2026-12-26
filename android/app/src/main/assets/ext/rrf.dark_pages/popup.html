@@ -1,0 +1,38 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin:0; padding:14px; background:transparent; color:#e8f1f8;
+         font:13px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  h1 { font-size:12px; margin:0 0 4px; text-transform:uppercase; letter-spacing:.06em; opacity:.65; }
+  p { margin:0 0 12px; opacity:.75; font-size:12px; }
+  .toggle { display:flex; align-items:center; gap:10px; }
+  .switch { position:relative; width:42px; height:24px; border-radius:12px; background:#28323d;
+            cursor:pointer; transition:background .15s; }
+  .switch.on { background:#35b79a; }
+  .knob { position:absolute; top:3px; left:3px; width:18px; height:18px; border-radius:50%;
+          background:#fff; transition:left .15s; }
+  .switch.on .knob { left:21px; }
+  .state { font-size:12px; opacity:.8; }
+</style></head>
+<body>
+<h1>Dark Pages</h1>
+<p>Inverts pages that have no dark mode. Reload to apply.</p>
+<div class="toggle">
+  <div class="switch" id="sw"><div class="knob"></div></div>
+  <span class="state" id="state">on</span>
+</div>
+<script src="../shim.js"></script>
+<script>
+  var sw = document.getElementById("sw");
+  var label = document.getElementById("state");
+  function paint(on) { sw.className = on ? "switch on" : "switch"; label.textContent = on ? "on" : "off"; }
+  chrome.storage.local.get(["dark_enabled"], function (d) { paint(d.dark_enabled !== false); });
+  sw.onclick = function () {
+    chrome.storage.local.get(["dark_enabled"], function (d) {
+      var next = d.dark_enabled === false;
+      chrome.storage.local.set({ dark_enabled: next }, function () { paint(next); });
+    });
+  };
+</script>
+</body></html>

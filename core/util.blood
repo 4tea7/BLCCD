@@ -1,0 +1,167 @@
+namespace rrf.util
+
+// Shared plumbing for the core: line protocols, hex, and small parsers.
+//
+// Everything the JNI boundary carries is newline-delimited text, so these helpers
+// are used by nearly every module. They are deliberately boring.
+
+/// Split `s` into lines, dropping a trailing empty line and any CR.
+pub fn lines(s: str) -> Vec<str> fails { std.Malformed } {
+    let raw = s.split("\n")
+    let out = Vec.with_capacity<str>(raw.len())
+    for i in 0..raw.len() {
+        let line = raw.get(i) ?? ""
+        let clean = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if !(i == raw.len() - 1 && clean.len() == 0) {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+/// `field(line, i)` — the i-th tab-separated field, or "" when absent.
+pub fn field(line: str, index: u64) -> str {
+    let parts = line.split("\t")
+    if index >= parts.len() {
+        return ""
+    }
+    let found = parts.get(index) ?? ""
+    found.clone()
+}
+
+pub fn field_count(line: str) -> u64 {
+    line.split("\t").len()
+}
+
+/// Uppercase hex of the low byte of `b`, into `out`.
+pub fn push_hex_byte(mut out: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    let hi = b.to_u64() / 16
+    let lo = b.to_u64() % 16
+    std.text.push(mut out, digits[hi..hi + 1].clone())
+    std.text.push(mut out, digits[lo..lo + 1].clone())
+}
+
+pub fn hex_digit_value(c: u8) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c.to_f64().to_i32() - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c.to_f64().to_i32() - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c.to_f64().to_i32() - 55
+    }
+    -1
+}
+
+/// `RRGGBB` or `#RRGGBB` -> (r, g, b), or (0,0,0) when malformed.
+pub fn parse_rgb_hex(s: str) -> (u8, u8, u8) {
+    let text = std.text.trim(s)
+    let body = if text.starts_with("#") { text[1..].clone() } else { text.clone() }
+    if body.len() != 6 {
+        return (0, 0, 0)
+    }
+    let src = std.bytes.of_str(body)
+    let r = combine_digits(src.get(0) ?? 0, src.get(1) ?? 0)
+    let g = combine_digits(src.get(2) ?? 0, src.get(3) ?? 0)
+    let b = combine_digits(src.get(4) ?? 0, src.get(5) ?? 0)
+    (r, g, b)
+}
+
+fn combine_digits(hi: u8, lo: u8) -> u8 {
+    let h = hex_digit_value(hi)
+    let l = hex_digit_value(lo)
+    if h < 0 || l < 0 {
+        return 0
+    }
+    let value = h * 16 + l
+    if value < 0 {
+        return 0
+    }
+    value.to_f64().to_u8()
+}
+
+/// `(r, g, b)` -> `RRGGBB`, uppercase, no leading `#`.
+pub fn rgb_hex(r: u8, g: u8, b: u8) -> str {
+    let out = std.text.with_capacity(6)
+    push_hex_byte(mut out, r)
+    push_hex_byte(mut out, g)
+    push_hex_byte(mut out, b)
+    out
+}
+
+/// Parse a decimal integer, clamping to `0..=max` and falling back to `fallback`.
+pub fn parse_bounded(s: str, max: i32, fallback: i32) -> i32 {
+    let trimmed = std.text.trim(s)
+    if trimmed.len() == 0 {
+        return fallback
+    }
+    let value = try { std.num.parse_i32(trimmed)? } catch { _ => fallback }
+    if value < 0 {
+        return 0
+    }
+    if value > max {
+        return max
+    }
+    value
+}
+
+/// ASCII lowercase, allocation-light.
+pub fn lower(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b = src.get(i) ?? 0
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Byte-wise, case-insensitive equality.
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    for i in 0..x.len() {
+        let l = to_lower_byte(x.get(i) ?? 0)
+        let r = to_lower_byte(y.get(i) ?? 0)
+        if l != r {
+            return false
+        }
+    }
+    true
+}
+
+fn to_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+pub fn clamp_i32(value: i32, low: i32, high: i32) -> i32 {
+    if value < low {
+        return low
+    }
+    if value > high {
+        return high
+    }
+    value
+}
+
+pub fn clamp_u64(value: u64, low: u64, high: u64) -> u64 {
+    if value < low {
+        return low
+    }
+    if value > high {
+        return high
+    }
+    value
+}

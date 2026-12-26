@@ -1,0 +1,58 @@
+namespace rrf.ext.tests
+
+fn sample_manifest() -> str {
+    "id=abcdefghijklmnopabcdefghijklmnop\nname=Reading List\nversion=1.2.0\nmanifest_version=3\npermissions=storage,tabs\nhosts=*://*.example.com/*\npopup=popup.html\ncontent_js=content.js\ncontent_css=content.css\nmatches=*://*.example.com/*\nrun_at=document_idle"
+}
+
+test "manifest wire round-trips" {
+    let m = rrf.ext.manifest_from_wire(sample_manifest()) ?
+    assert m.id == "abcdefghijklmnopabcdefghijklmnop"
+    assert m.name == "Reading List"
+    assert m.version == "1.2.0"
+    assert m.manifest_version == "3"
+    assert m.popup == "popup.html"
+    assert m.run_at == "document_idle"
+}
+
+test "valid manifests validate, with a risk level" {
+    let v = rrf.ext.validate(rrf.ext.manifest_from_wire(sample_manifest())?) ?
+    assert v.ok
+    assert v.risk == "medium"
+    assert rrf.ext.validation_wire(v).starts_with("ok")
+}
+
+test "invalid manifests explain themselves" {
+    let broken = rrf.ext.manifest_from_wire("id=nope\nname=X\nversion=1\nmanifest_version=3") ?
+    let v = rrf.ext.validate(broken) ?
+    assert !v.ok
+    assert v.error.contains("id")
+    let mv2 = rrf.ext.manifest_from_wire("id=abcdefghijklmnopabcdefghijklmnop\nname=X\nversion=1\nmanifest_version=2") ?
+    assert rrf.ext.validate(mv2)?.error.contains("v3")
+    let escape = rrf.ext.manifest_from_wire("id=abcdefghijklmnopabcdefghijklmnop\nname=X\nversion=1\nmanifest_version=3\npopup=../evil.html") ?
+    assert !rrf.ext.validate(escape)?.ok
+}
+
+test "broad permissions are high risk" {
+    let broad = rrf.ext.manifest_from_wire("id=abcdefghijklmnopabcdefghijklmnop\nname=X\nversion=1\nmanifest_version=3\nhosts=<all_urls>") ?
+    assert rrf.ext.validate(broad)?.risk == "high"
+}
+
+test "match patterns cover the three shapes" {
+    assert rrf.ext.match_pattern("*://*.example.com/*", "https://news.example.com/a")?
+    assert rrf.ext.match_pattern("*://*.example.com/*", "https://example.com/a")?
+    assert !rrf.ext.match_pattern("*://*.example.com/*", "https://example.com.evil.test/a")?
+    assert rrf.ext.match_pattern("https://example.com/*", "http://example.com/a")? == false
+    assert rrf.ext.match_pattern("<all_urls>", "ftp://files.example.com/x")?
+    assert rrf.ext.match_pattern("*://example.com/specific/*", "https://example.com/specific/page")?
+    assert !rrf.ext.match_pattern("*://example.com/specific/*", "https://example.com/other/page")?
+}
+
+test "injection plans list only matching extensions" {
+    let other = "id=abcdefghijklmnopabcdefghijklmnop\nname=Other\nversion=1\nmanifest_version=3\nmatches=https://other.example/*\ncontent_js=o.js"
+    let both = "${sample_manifest()}\n---\n${other}"
+    let plan = rrf.ext.injections("https://www.example.com/page", both) ?
+    assert plan.contains("content.js")
+    assert !plan.contains("o.js")
+    let none = rrf.ext.injections("https://elsewhere.example/", both) ?
+    assert none == ""
+}

@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin:0; padding:16px; background:transparent; color:#e8f1f8;
+         font:13px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  h1 { font-size:12px; margin:0 0 6px; text-transform:uppercase; letter-spacing:.06em; opacity:.65; }
+  .big { font-size:34px; font-weight:700; letter-spacing:-.02em; }
+  .unit { font-size:11px; opacity:.6; margin-top:2px; }
+  .url { font-size:11px; opacity:.55; margin-top:10px; word-break:break-all; }
+</style></head>
+<body>
+<h1>Word Count</h1>
+<div class="big" id="count">—</div>
+<div class="unit" id="unit">words</div>
+<div class="url" id="url"></div>
+<script src="../shim.js"></script>
+<script>
+  chrome.storage.local.get(["last_count", "last_minutes", "last_url"], function (d) {
+    var count = d.last_count || 0;
+    document.getElementById("count").textContent = count ? count.toLocaleString() : "—";
+    document.getElementById("unit").textContent = count
+      ? count + " words · about " + (d.last_minutes || 1) + " min read"
+      : "open a page to measure it";
+    document.getElementById("url").textContent = d.last_url || "";
+  });
+</script>
+</body></html>

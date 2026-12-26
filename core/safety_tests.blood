@@ -1,0 +1,44 @@
+namespace rrf.safety.tests
+
+test "download names are sanitised" {
+    assert rrf.safety.download_name("https://example.com/files/report%202024.pdf", "download") ?
+        == "report_2024.pdf"
+    assert rrf.safety.download_name("https://example.com/%2e%2e%2fetc%2fpasswd", "download") ?
+        == "_.._etc_passwd"
+    assert rrf.safety.download_name("https://example.com/", "download") ? == "download"
+    assert rrf.safety.download_name("https://example.com/.hidden", "download") ? == "_.hidden"
+}
+
+test "dangerous downloads are flagged" {
+    assert rrf.safety.is_dangerous_download("https://example.com/app.apk")?
+    assert rrf.safety.is_dangerous_download("https://example.com/setup.exe")?
+    assert !rrf.safety.is_dangerous_download("https://example.com/photo.jpg")?
+    assert rrf.safety.download_extension("https://example.com/archive.tar.gz")? == "gz"
+}
+
+test "suspicious urls carry a reason" {
+    assert rrf.safety.suspicious_reason("https://apple.com@evil.example/login")?.len() > 0
+    assert rrf.safety.suspicious_reason("https://xn--80ak6aa92e.com/")?.len() > 0
+    assert rrf.safety.suspicious_reason("https://a.b.c.d.e.f.example/")?.len() > 0
+    assert rrf.safety.suspicious_reason("https://example.com/")? == ""
+}
+
+test "verdicts rank installers above archives above cleartext" {
+    assert rrf.safety.verdict("https://example.com/x.apk")?.reason.len() > 0
+    let apk = rrf.safety.verdict("https://example.com/x.apk")?
+    let zip = rrf.safety.verdict("https://example.com/x.zip")?
+    let plain = rrf.safety.verdict("https://example.com/x")?
+    assert apk.reason.contains("install")
+    assert zip.reason.contains("archive")
+    assert plain.reason == ""
+    let clear = rrf.safety.verdict("http://example.com/x")?
+    assert clear.reason.contains("not encrypted")
+}
+
+test "wire carries risk, reason and filename" {
+    let wire = rrf.safety.wire("https://example.com/files/tool.zip", "download") ?
+    let lines = wire.split("\n")
+    assert lines[0] == "warn"
+    assert lines[2] == "tool.zip"
+    assert rrf.safety.wire("https://example.com/a.apk", "download") ?.starts_with("dangerous")
+}

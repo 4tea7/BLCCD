@@ -1,0 +1,79 @@
+namespace rrf.store
+
+// The Chrome Web Store: turning a pasted link into an extension id, and an id into
+// the CRX this browser can actually download.
+
+const store_host: str = "chromewebstore.google.com"
+
+pub fn is_extension_id(id: str) -> bool {
+    if id.len() != 32 {
+        return false
+    }
+    let bytes = std.bytes.of_str(id)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 97 || b > 112 {
+            return false
+        }
+    }
+    true
+}
+
+/// A 32-character id hiding in a store URL, a query string, or the input itself.
+pub fn id_from_url(input: str) -> str fails { std.Malformed } {
+    let text = std.text.trim(input)
+    if is_extension_id(text) {
+        return text.clone()
+    }
+    if !std.text.contains(text, "://") {
+        return "".clone()
+    }
+    let url = rrf.urlx.normalise(text)?
+    let u = rrf.urlx.parse(url)?
+    let labels = u.path.split("/")
+    // `…/detail/<slug>/<id>` — the id is the last label that looks like one.
+    let i = labels.len()
+    while i > 0 {
+        let candidate = rrf.util.lower(labels[i - 1])
+        if is_extension_id(candidate) {
+            return candidate
+        }
+        i = i - 1
+    }
+    // `…?id=<id>` on the older store host.
+    let params = u.query.split("&")
+    for j in 0..params.len() {
+        let param = params[j]
+        if std.text.starts_with(param, "id=") {
+            let value = rrf.util.lower(param[3..].clone())
+            if is_extension_id(value) {
+                return value
+            }
+        }
+    }
+    ""
+}
+
+pub fn detail_url(id: str) -> str {
+    "https://${store_host}/detail/${id}"
+}
+
+/// The update-service URL the store itself uses; `crx3` is the format Android can
+/// unpack, and `prodversion` has to look like a Chrome version or the service 400s.
+pub fn crx_url(id: str, prodversion: str) -> str fails { std.Malformed } {
+    if !is_extension_id(id) {
+        return "".clone()
+    }
+    let version = if prodversion.len() == 0 { "126.0.0.0".clone() } else { prodversion.clone() }
+    "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=${version}&acceptformat=crx2,crx3&x=id%3D${id}%26uc"
+}
+
+/// `id\ncrx\ndetail` or `error\nreason`.
+pub fn install_wire(input: str, prodversion: str) -> str fails { std.Malformed } {
+    let id = id_from_url(input)?
+    if id.len() == 0 {
+        return "error\nno extension id in that link"
+    }
+    let crx = crx_url(id, prodversion)?
+    "${id}\n${crx}\n${detail_url(id)}"
+}

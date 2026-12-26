@@ -1,0 +1,85 @@
+namespace rrf.filter.tests
+
+fn list(text: str) -> rrf.filter.RuleSet fails { std.Malformed } {
+    rrf.filter.parse_list(text)?
+}
+
+fn verdict(set: rrf.filter.RuleSet, url: str, kind: str, doc: str) -> str fails { std.Malformed } {
+    match rrf.filter.decide(set, url, kind, doc)? {
+        .Block => "block",
+        .Allow => "allow",
+        .Hide => "hide",
+        _ => "none",
+    }
+}
+
+test "host-anchored rules block the host and its subdomains" {
+    let set = list("||ads.example.com^\n")?
+    assert verdict(set, "https://ads.example.com/banner.js", "script", "news.com")? == "block"
+    assert verdict(set, "https://sub.ads.example.com/x", "image", "news.com")? == "block"
+    assert verdict(set, "https://example.com/ads.example.com", "script", "news.com")? == "none"
+    assert verdict(set, "https://notads.example.com/x", "script", "news.com")? == "none"
+}
+
+test "comments, blank lines and junk are skipped" {
+    let set = list("! a comment\n\n[Adblock Plus 2.0]\n||a.example^\n#$#abp-snippets\n")?
+    assert set.networks == 1
+    assert verdict(set, "https://a.example/x", "other", "doc.example")? == "block"
+}
+
+test "exceptions outrank blocks, always" {
+    let set = list("||tracker.example^\n@@||tracker.example/allowed$$domain=friendly.example\n")?
+    assert verdict(set, "https://tracker.example/beacon", "ping", "other.example")? == "block"
+    assert verdict(set, "https://tracker.example/allowed", "ping", "friendly.example")? == "allow"
+}
+
+test "wildcards and separators" {
+    let set = list("/ads/*/banner\n||metrics.example^stats^\n")?
+    assert verdict(set, "https://site.example/ads/300/banner", "image", "site.example")? == "block"
+    assert verdict(set, "https://site.example/ads/banner", "image", "site.example")? == "none"
+    assert verdict(set, "https://metrics.example/stats?x=1", "xhr", "site.example")? == "block"
+}
+
+test "start anchors and case folding" {
+    let set = list("|https://strict.example/path\n||Mixed.Case.Example^\n")?
+    assert verdict(set, "https://strict.example/path/x", "other", "doc.example")? == "block"
+    assert verdict(set, "https://other.example/?u=https://strict.example/path", "other", "doc.example")? == "none"
+    assert verdict(set, "https://mixed.case.example/x", "script", "doc.example")? == "block"
+}
+
+test "resource kind options" {
+    let set = list("||cdn.example^$$script,image\n")?
+    assert verdict(set, "https://cdn.example/a.js", "script", "doc.example")? == "block"
+    assert verdict(set, "https://cdn.example/a.png", "image", "doc.example")? == "block"
+    assert verdict(set, "https://cdn.example/a.css", "stylesheet", "doc.example")? == "none"
+    let negated = list("||cdn.example^$$~image\n")?
+    assert verdict(negated, "https://cdn.example/a.png", "image", "doc.example")? == "none"
+    assert verdict(negated, "https://cdn.example/a.js", "script", "doc.example")? == "block"
+}
+
+test "domain options scope rules to a site" {
+    let set = list("||pixel.example^$$domain=only.example\n")?
+    assert verdict(set, "https://pixel.example/x", "image", "only.example")? == "block"
+    assert verdict(set, "https://pixel.example/x", "image", "sub.only.example")? == "block"
+    assert verdict(set, "https://pixel.example/x", "image", "elsewhere.example")? == "none"
+}
+
+test "cosmetic rules become per-document css" {
+    let set = list("##.global-ad\nexample.com##.site-ad\nexample.com#@#.site-ad\nother.com##.site-ad\n")?
+    let css = rrf.filter.cosmetic_css(set, "example.com")?
+    assert css.contains(".global-ad")
+    assert !css.contains(".site-ad")
+    assert css.ends_with("{display:none!important}")
+    let other = rrf.filter.cosmetic_css(set, "other.com")?
+    assert other.contains(".site-ad")
+    let none = rrf.filter.cosmetic_css(list("example.com##.x\n")?, "third.example")?
+    assert none == ""
+}
+
+test "the wire line reports counts" {
+    let set = list("||a.example^\n##.x\n##.y\nexample.com#@#.y\n")?
+    let wire = rrf.filter.wire(set)
+    let parts = wire.split("\t")
+    assert parts[0] == "1"
+    assert parts[1] == "3"
+}

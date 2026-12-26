@@ -1,0 +1,284 @@
+namespace rrf.omnibox
+
+// What the address bar means. Chrome and Firefox both spend a lot of effort here;
+// RRF's rule is simpler and more predictable: an input is an address if it *could*
+// be one, a `:` command if it starts with a colon, and a search otherwise.
+
+pub enum Kind {
+    Url
+    Search
+    Command
+    Empty
+}
+
+pub struct Classified {
+    pub kind: Kind
+    /// Loadable URL for `.Url`, query text for `.Search`, command name for `.Command`.
+    pub target: str
+}
+
+pub struct SearchEngine {
+    pub name: str
+    pub template: str
+}
+
+/// TLDs common enough that typing `host.tld` should navigate rather than search.
+/// Any two-letter TLD is also accepted, so country domains need no entry here.
+fn tlds() -> Vec<str> {
+    let out = Vec.with_capacity<str>(48)
+    out.push("com")
+    out.push("org")
+    out.push("net")
+    out.push("dev")
+    out.push("io")
+    out.push("co")
+    out.push("app")
+    out.push("ai")
+    out.push("me")
+    out.push("sh")
+    out.push("xyz")
+    out.push("info")
+    out.push("edu")
+    out.push("gov")
+    out.push("mil")
+    out.push("int")
+    out.push("biz")
+    out.push("page")
+    out.push("site")
+    out.push("online")
+    out.push("store")
+    out.push("tech")
+    out.push("blog")
+    out.push("wiki")
+    out.push("news")
+    out.push("live")
+    out.push("cloud")
+    out.push("link")
+    out.push("email")
+    out.push("social")
+    out.push("systems")
+    out.push("tools")
+    out.push("zone")
+    out.push("click")
+    out.push("space")
+    out.push("website")
+    out.push("mobi")
+    out.push("name")
+    out.push("pro")
+    out.push("tv")
+    out.push("fm")
+    out.push("gg")
+    out.push("to")
+    out.push("cc")
+    out.push("ws")
+    out.push("local")
+    out.push("test")
+    out
+}
+
+pub fn engines() -> Vec<SearchEngine> {
+    let out = Vec.with_capacity<SearchEngine>(8)
+    out.push(SearchEngine { name: "DuckDuckGo", template: "https://duckduckgo.com/?q=%s" })
+    out.push(SearchEngine { name: "Google", template: "https://www.google.com/search?q=%s" })
+    out.push(SearchEngine { name: "Brave Search", template: "https://search.brave.com/search?q=%s" })
+    out.push(SearchEngine { name: "Bing", template: "https://www.bing.com/search?q=%s" })
+    out.push(SearchEngine { name: "Startpage", template: "https://www.startpage.com/sp/search?query=%s" })
+    out.push(SearchEngine { name: "Ecosia", template: "https://www.ecosia.org/search?q=%s" })
+    out.push(SearchEngine { name: "Mojeek", template: "https://www.mojeek.com/search?q=%s" })
+    out.push(SearchEngine { name: "Searx", template: "https://searx.be/search?q=%s" })
+    out
+}
+
+pub fn default_template() -> str {
+    "https://duckduckgo.com/?q=%s"
+}
+
+pub fn default_homepage() -> str {
+    "https://duckduckgo.com"
+}
+
+/// Wire form for the settings panel: one `Name\ttemplate` line per engine.
+pub fn engines_wire() -> str fails { std.Malformed } {
+    let list = engines()
+    let out = std.text.with_capacity(512)
+    for i in 0..list.len() {
+        let engine = list[i]
+        if i > 0 {
+            std.text.push(mut out, "\n")
+        }
+        std.text.push(mut out, engine.name.clone())
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, engine.template.clone())
+    }
+    out
+}
+
+fn host_shaped(host: str) -> bool fails { std.Malformed } {
+    if host.len() == 0 || host.len() > 253 {
+        return false
+    }
+    if !rrf.text.is_host_charset(host) {
+        return false
+    }
+    let labels = host.split(".")
+    if labels.len() < 2 {
+        return false
+    }
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.len() == 0 || label.len() > 63 {
+            return false
+        }
+        if std.text.starts_with(label, "-") || std.text.ends_with(label, "-") {
+            return false
+        }
+    }
+    let last = rrf.util.lower(labels[labels.len() - 1])
+    if last.len() >= 2 && is_alpha(last) {
+        if last.len() == 2 {
+            return true
+        }
+        let known = tlds()
+        for i in 0..known.len() {
+            if known[i] == last {
+                return true
+            }
+        }
+        return false
+    }
+    // Dotted quad: an address even though it has no TLD.
+    if labels.len() == 4 {
+        let numeric = true
+        for i in 0..labels.len() {
+            if !is_numeric(labels[i]) {
+                numeric = false
+            }
+        }
+        return numeric
+    }
+    false
+}
+
+fn is_alpha(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_numeric(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+/// Could this text plausibly be an address the user wants loaded?
+pub fn is_probably_url(input: str) -> bool fails { std.Malformed } {
+    let text = std.text.trim(input)
+    if text.len() == 0 {
+        return false
+    }
+    let (scheme, _rest) = rrf.urlx.scheme_split(text)?
+    if scheme.len() > 0 {
+        return true
+    }
+    // Spaces mean a query, not an address.
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 32 || b == 9 || b == 10 {
+            return false
+        }
+    }
+    let host = rrf.urlx.bare_host(text)
+    if host_shaped(host)? {
+        return true
+    }
+    rrf.urlx.is_local_host(host)
+}
+
+pub fn classify(input: str) -> Classified fails { std.Malformed } {
+    let text = std.text.trim(input)
+    if text.len() == 0 {
+        return Classified { kind: Kind.Empty, target: "".clone() }
+    }
+    if std.text.starts_with(text, ":") {
+        let name = rrf.util.lower(std.text.trim(text[1..].clone()))
+        return Classified { kind: Kind.Command, target: name }
+    }
+    // `javascript:` in the address bar is a phishing vector, not a feature.
+    if std.text.starts_with(text, "javascript:") {
+        return Classified { kind: Kind.Search, target: text.clone() }
+    }
+    let (scheme, _rest) = rrf.urlx.scheme_split(text)?
+    if scheme.len() > 0 {
+        return Classified { kind: Kind.Url, target: rrf.urlx.normalise(text)? }
+    }
+    if is_probably_url(text)? {
+        return Classified { kind: Kind.Url, target: rrf.urlx.normalise(text)? }
+    }
+    Classified { kind: Kind.Search, target: text.clone() }
+}
+
+/// Build the search URL for `query`, using `template` when it has a `%s`.
+pub fn search_url(query: str, template: str) -> str fails { std.Malformed } {
+    let tpl = if std.text.contains(template, "%s") { template.clone() } else { default_template() }
+    let encoded = rrf.text.percent_encode(query, true)
+    let parts = tpl.split("%s")
+    if parts.len() < 2 {
+        return tpl.clone()
+    }
+    let out = std.text.with_capacity(tpl.len() + encoded.len())
+    for i in 0..parts.len() {
+        if i > 0 {
+            std.text.push(mut out, encoded.clone())
+        }
+        std.text.push(mut out, parts[i].clone())
+    }
+    rrf.urlx.normalise(out)?
+}
+
+/// The URL a pane should load for this input, or "" when it is a command/empty.
+pub fn resolve(input: str, template: str) -> str fails { std.Malformed } {
+    let c = classify(input)?
+    match c.kind {
+        .Url => c.target.clone(),
+        .Search => search_url(c.target, template)?,
+        _ => "".clone(),
+    }
+}
+
+/// `kind\ntarget` — the wire form used across JNI.
+pub fn wire(c: Classified) -> str fails { std.Malformed } {
+    let name = match c.kind {
+        .Url => "url",
+        .Search => "search",
+        .Command => "command",
+        _ => "empty",
+    }
+    "${name}\n${c.target}"
+}
+
+/// Display string for the omnibox: the URL without scheme, or the raw query.
+pub fn display_for(input: str) -> str fails { std.Malformed } {
+    let text = std.text.trim(input)
+    if is_probably_url(text)? {
+        return rrf.text.display_url(text)?
+    }
+    text.clone()
+}

@@ -1,0 +1,522 @@
+namespace rrf.urlx
+
+// The URL engine: parsing, canonicalisation, origins, registrable domains.
+//
+// This is deliberately hand-written rather than delegated: the browser needs to
+// answer "what will this actually load?" for text the user pasted, and it needs the
+// same answer in the omnibox, the blocker and the security interstitial. One
+// parser, one canonical form.
+
+pub struct Url {
+    pub scheme: str
+    /// `user:pass@` part without the `@`, "" when absent.
+    pub userinfo: str
+    pub host: str
+    /// "" when absent or when it is the scheme's default.
+    pub port: str
+    /// Starts with "/" for any URL with an authority, "" for `about:`-style URLs.
+    pub path: str
+    pub query: str
+    pub fragment: str
+}
+
+fn byte_at(s: str, i: u64) -> u8 {
+    std.bytes.of_str(s)[i]
+}
+
+/// Index of the first byte equal to `target`, or `None`.
+fn find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// Index of the first byte in `{a, b, c, d}`, or `None`.
+fn find_any(s: str, a: u8, b: u8, c: u8, d: u8, from: u64) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = from
+    while i < bytes.len() {
+        let v = bytes[i]
+        if v == a || v == b || v == c || v == d {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn is_scheme_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+        b == 43 || b == 45 || b == 46
+}
+
+fn is_opaque_scheme(name: str) -> bool {
+    name == "about" || name == "data" || name == "mailto" || name == "tel" ||
+        name == "sms" || name == "javascript" || name == "file" || name == "blob" ||
+        name == "chrome" || name == "view-source" || name == "intent" ||
+        name == "ftp" || name == "ws" || name == "wss" || name == "magnet"
+}
+
+/// Split `scheme:rest`, or `("", raw)` when there is no scheme prefix.
+fn split_scheme(raw: str) -> (str, str) fails { std.Malformed } {
+    match find_byte(raw, 58, 0) {
+        .Some(colon) => {
+            if colon == 0 {
+                return ("".clone(), raw.clone())
+            }
+            let head = raw[0..colon].clone()
+            let bytes = std.bytes.of_str(head)
+            for i in 0..bytes.len() {
+                if !is_scheme_char(bytes[i]) {
+                    return ("".clone(), raw.clone())
+                }
+            }
+            let lowered = rrf.util.lower(head)
+            let rest = raw[colon + 1..].clone()
+            if !std.text.starts_with(rest, "//") && !is_opaque_scheme(lowered) {
+                return ("".clone(), raw.clone())
+            }
+            (lowered, rest)
+        }
+        .None => ("".clone(), raw.clone()),
+    }
+}
+
+fn authority_end(rest: str) -> u64 {
+    match find_any(rest, 47, 63, 35, 0, 0) {
+        .Some(i) => i,
+        .None => rest.len(),
+    }
+}
+
+/// Split `user:pass@host:port` into its parts.
+fn split_authority(authority: str) -> (str, str, str) fails { std.Malformed } {
+    let userinfo = ""
+    let hostport = authority.clone()
+    match rrf.text.last_index_of(authority, 64) {
+        .Some(at) => {
+            userinfo = authority[0..at].clone()
+            hostport = authority[at + 1..].clone()
+        }
+        .None => {}
+    }
+    if std.text.starts_with(hostport, "[") {
+        // IPv6 literal: the colon inside the brackets is not a port separator.
+        match find_byte(hostport, 93, 0) {
+            .Some(close) => {
+                let host = hostport[0..close + 1].clone()
+                if close + 1 < hostport.len() && byte_at(hostport, close + 1) == 58 {
+                    return (userinfo, host, hostport[close + 2..].clone())
+                }
+                return (userinfo, host, "".clone())
+            }
+            .None => return (userinfo, hostport.clone(), "".clone()),
+        }
+    }
+    match rrf.text.last_index_of(hostport, 58) {
+        .Some(colon) => {
+            let candidate = hostport[colon + 1..].clone()
+            if candidate.len() > 0 && is_all_digits(candidate) {
+                return (userinfo, hostport[0..colon].clone(), candidate)
+            }
+            (userinfo, hostport.clone(), "".clone())
+        }
+        .None => (userinfo, hostport.clone(), "".clone()),
+    }
+}
+
+fn is_all_digits(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+/// Public wrapper: `("https", "//example.com/x")`, or `("", raw)` when there is none.
+pub fn scheme_split(raw: str) -> (str, str) fails { std.Malformed } {
+    split_scheme(raw)?
+}
+
+pub fn parse(raw: str) -> Url fails { std.Malformed } {
+    let text = std.text.trim(raw)
+    let (scheme, rest) = split_scheme(text)?
+    if !std.text.starts_with(rest, "//") {
+        // Opaque URL: about:blank, data:…, mailto:…, javascript:…
+        return Url {
+            scheme: scheme.clone(),
+            userinfo: "".clone(),
+            host: "".clone(),
+            port: "".clone(),
+            path: rest.clone(),
+            query: "".clone(),
+            fragment: "".clone(),
+        }
+    }
+    let body = rest[2..].clone()
+    let end = authority_end(body)
+    let authority = body[0..end].clone()
+    let tail = body[end..].clone()
+    let (userinfo, host, port) = split_authority(authority)?
+    let path_end = match find_any(tail, 63, 35, 0, 0, 0) {
+        .Some(i) => i,
+        .None => tail.len(),
+    }
+    let path = tail[0..path_end].clone()
+    let after_path = tail[path_end..].clone()
+    let query = match find_byte(after_path, 63, 0) {
+        .Some(_) => {
+            let without = after_path[1..].clone()
+            match find_byte(without, 35, 0) {
+                .Some(hash) => without[0..hash].clone(),
+                .None => without.clone(),
+            }
+        }
+        .None => "".clone(),
+    }
+    let fragment = match find_byte(after_path, 35, 0) {
+        .Some(hash) => after_path[hash + 1..].clone(),
+        .None => "".clone(),
+    }
+    Url {
+        scheme: scheme.clone(),
+        userinfo: userinfo.clone(),
+        host: rrf.util.lower(host),
+        port: port.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        fragment: fragment.clone(),
+    }
+}
+
+pub fn default_port(scheme: str) -> str {
+    if scheme == "https" {
+        return "443"
+    }
+    if scheme == "http" {
+        return "80"
+    }
+    if scheme == "ws" {
+        return "80"
+    }
+    if scheme == "wss" {
+        return "443"
+    }
+    "".clone()
+}
+
+pub fn is_web_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" ||
+        scheme == "ftp" || scheme == "file"
+}
+
+/// The address a bare `host[:port][/path]` should be fetched from.
+/// `host:8080/a?b` -> `host`: the part that decides http-vs-https.
+pub fn bare_host(text: str) -> str {
+    match find_any(text, 47, 63, 35, 58, 0) {
+        .Some(end) => text[0..end].clone(),
+        .None => text.clone(),
+    }
+}
+
+pub fn scheme_for_host(host: str) -> str {
+    if is_local_host(host) {
+        return "http"
+    }
+    "https"
+}
+
+pub fn is_local_host(host: str) -> bool {
+    let h = rrf.util.lower(host)
+    if h == "localhost" || h == "127.0.0.1" || h == "0.0.0.0" || h == "::1" || h == "[::1]" {
+        return true
+    }
+    if std.text.ends_with(h, ".localhost") || std.text.ends_with(h, ".local") ||
+        std.text.ends_with(h, ".test") || std.text.ends_with(h, ".invalid") {
+        return true
+    }
+    is_private_ipv4(h)
+}
+
+fn is_private_ipv4(h: str) -> bool {
+    if std.text.starts_with(h, "10.") {
+        return true
+    }
+    if std.text.starts_with(h, "192.168.") {
+        return true
+    }
+    if std.text.starts_with(h, "169.254.") {
+        return true
+    }
+    if std.text.starts_with(h, "172.") {
+        let labels = h.split(".")
+        if labels.len() > 1 {
+            let second = labels.get(1) ?? ""
+            let n = try { std.num.parse_i32(second)? } catch { _ => -1 }
+            if n >= 16 && n <= 31 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Canonical serialisation: lowercased scheme/host, no default port, path present.
+pub fn normalise(raw: str) -> str fails { std.Malformed } {
+    let text = std.text.trim(raw)
+    if text.len() == 0 {
+        return ""
+    }
+    let (probe_scheme, _rest) = split_scheme(text)?
+    let explicit = probe_scheme.len() > 0
+    let looks_hostlike = match find_byte(text, 47, 0) {
+        .Some(slash) => slash > 0,
+        .None => true,
+    }
+    let with_scheme = if explicit {
+        text.clone()
+    } else if looks_hostlike {
+        "${scheme_for_host(bare_host(text))}://${text}"
+    } else {
+        return text.clone()
+    }
+    match try { parse(with_scheme)? } catch { _ => parse("about:blank")? } {
+        u => {
+            if u.scheme == "about" || u.scheme == "data" || u.scheme == "mailto" ||
+                u.scheme == "javascript" || u.host.len() == 0 {
+                return with_scheme.clone()
+            }
+            let kept_port = if u.port == default_port(u.scheme) { "".clone() } else { u.port.clone() }
+            let path = if u.path.len() == 0 { "/".clone() } else { u.path.clone() }
+            let host_part = if kept_port.len() > 0 {
+                "${u.host}:${kept_port}"
+            } else {
+                u.host.clone()
+            }
+            let user_part = if u.userinfo.len() > 0 { "${u.userinfo}@" } else { "".clone() }
+            let query_part = if u.query.len() > 0 { "?${u.query}" } else { "".clone() }
+            let fragment_part = if u.fragment.len() > 0 { "#${u.fragment}" } else { "".clone() }
+            "${u.scheme}://${user_part}${host_part}${path}${query_part}${fragment_part}"
+        }
+    }
+}
+
+pub fn origin(raw: str) -> str fails { std.Malformed } {
+    let u = parse(normalise(raw)?)?
+    if u.host.len() == 0 {
+        return "${u.scheme}:"
+    }
+    let kept_port = if u.port == default_port(u.scheme) { "" } else { u.port.clone() }
+    if kept_port.len() > 0 {
+        return "${u.scheme}://${u.host}:${kept_port}"
+    }
+    "${u.scheme}://${u.host}"
+}
+
+/// Host of `raw` without failing: "" when the input is not address-shaped.
+pub fn host_of_lossy(raw: str) -> str {
+    let fallback = Url {
+        scheme: "".clone(),
+        userinfo: "".clone(),
+        host: "".clone(),
+        port: "".clone(),
+        path: "".clone(),
+        query: "".clone(),
+        fragment: "".clone(),
+    }
+    match try { parse(raw)? } catch { _ => fallback } {
+        u => u.host.clone(),
+    }
+}
+
+/// Lowercased scheme of `raw`, "" when there is none.
+pub fn scheme_only(raw: str) -> str {
+    match try { scheme_split(raw)? } catch { _ => ("".clone(), raw.clone()) } {
+        pair => pair.0.clone(),
+    }
+}
+
+pub fn host_of(raw: str) -> str fails { std.Malformed } {
+    let u = parse(normalise(raw)?)?
+    u.host.clone()
+}
+
+/// `https://h:8080/a?b` -> `/a?b`; "" when there is no authority.
+pub fn path_suffix(raw: str) -> str fails { std.Malformed } {
+    let u = parse(raw)?
+    if u.host.len() == 0 {
+        return "".clone()
+    }
+    let path = if u.path.len() == 0 { "/".clone() } else { u.path.clone() }
+    if u.query.len() > 0 {
+        return "${path}?${u.query}"
+    }
+    path
+}
+
+pub fn path_of(raw: str) -> str fails { std.Malformed } {
+    let u = parse(raw)?
+    if u.path.len() == 0 {
+        return "/"
+    }
+    u.path.clone()
+}
+
+/// Two-label public suffixes in the shipped list. A full PSL is overkill here: the
+/// goal is "does this host share a registrable domain with that one", which is used
+/// for per-site settings and for grouping tabs by site.
+fn two_level_suffixes() -> Vec<str> {
+    let out = Vec.with_capacity<str>(48)
+    out.push("co.uk")
+    out.push("org.uk")
+    out.push("ac.uk")
+    out.push("gov.uk")
+    out.push("me.uk")
+    out.push("co.jp")
+    out.push("ne.jp")
+    out.push("or.jp")
+    out.push("com.au")
+    out.push("net.au")
+    out.push("org.au")
+    out.push("co.nz")
+    out.push("co.za")
+    out.push("com.br")
+    out.push("com.cn")
+    out.push("com.tr")
+    out.push("com.mx")
+    out.push("com.ar")
+    out.push("com.sg")
+    out.push("com.hk")
+    out.push("com.tw")
+    out.push("co.in")
+    out.push("co.kr")
+    out.push("co.il")
+    out.push("com.pl")
+    out.push("com.ua")
+    out.push("co.id")
+    out.push("com.my")
+    out.push("com.ph")
+    out.push("com.vn")
+    out.push("com.eg")
+    out.push("com.sa")
+    out.push("com.pk")
+    out.push("com.ng")
+    out.push("github.io")
+    out.push("gitlab.io")
+    out.push("pages.dev")
+    out.push("netlify.app")
+    out.push("vercel.app")
+    out.push("workers.dev")
+    out.push("blogspot.com")
+    out
+}
+
+/// `a.b.example.co.uk` -> `example.co.uk`; IPs and single labels come back as-is.
+pub fn registrable(host: str) -> str {
+    let h = rrf.util.lower(host)
+    if std.text.starts_with(h, "[") || is_all_digits_quad(h) {
+        return h
+    }
+    let labels = h.split(".")
+    if labels.len() <= 2 {
+        return h
+    }
+    let last_two = "${labels[labels.len() - 2]}.${labels[labels.len() - 1]}"
+    let suffixes = two_level_suffixes()
+    let tail_labels: u64 = 2
+    let mut_tail = tail_labels
+    for i in 0..suffixes.len() {
+        if suffixes[i] == last_two {
+            mut_tail = 3
+        }
+    }
+    if labels.len() <= mut_tail {
+        return h
+    }
+    let out = std.text.with_capacity(h.len())
+    for i in labels.len() - mut_tail..labels.len() {
+        if out.len() > 0 {
+            std.text.push(mut out, ".")
+        }
+        std.text.push(mut out, labels[i].clone())
+    }
+    out
+}
+
+pub fn favicon(url: str) -> str fails { std.Malformed } {
+    let u = parse(normalise(url)?)?
+    if u.host.len() == 0 {
+        return ""
+    }
+    "${u.scheme}://${u.host}/favicon.ico"
+}
+
+/// Plain `http://` to a public host is the one case worth shouting about.
+pub fn is_cleartext_public(url: str) -> bool fails { std.Malformed } {
+    let u = parse(normalise(url)?)?
+    if u.scheme != "http" {
+        return false
+    }
+    if u.host.len() == 0 {
+        return false
+    }
+    !is_local_host(u.host)
+}
+
+/// Is this a URL the browser is willing to load in a tab at all?
+pub fn is_loadable(url: str) -> bool fails { std.Malformed } {
+    let u = parse(std.text.trim(url))?
+    if u.scheme.len() == 0 {
+        return false
+    }
+    is_web_scheme(u.scheme) || u.scheme == "about" || u.scheme == "data" ||
+        u.scheme == "chrome" || u.scheme == "view-source" || u.scheme == "javascript"
+}
+
+/// `scheme\nhost\nport\npath\nquery\nfragment\norigin\nregistrable\nfavicon\nflags`
+/// — one parse, all the derived facts the UI asks for.
+pub fn wire(raw: str) -> str fails { std.Malformed } {
+    let url = normalise(raw)?
+    let u = parse(url)?
+    let flags = std.text.with_capacity(24)
+    if is_cleartext_public(url)? {
+        std.text.push(mut flags, "cleartext,")
+    }
+    if u.userinfo.len() > 0 {
+        std.text.push(mut flags, "userinfo,")
+    }
+    if is_local_host(u.host) {
+        std.text.push(mut flags, "local,")
+    }
+    if std.text.starts_with(u.host, "[") {
+        std.text.push(mut flags, "ipv6,")
+    } else if is_all_digits_quad(u.host) {
+        std.text.push(mut flags, "ipv4,")
+    }
+    "${u.scheme}\n${u.host}\n${u.port}\n${u.path}\n${u.query}\n${u.fragment}\n${origin(url)?}\n${registrable(u.host)}\n${favicon(url)?}\n${flags}"
+}
+
+fn is_all_digits_quad(host: str) -> bool {
+    let labels = host.split(".")
+    if labels.len() != 4 {
+        return false
+    }
+    for i in 0..labels.len() {
+        if !is_all_digits(labels[i]) {
+            return false
+        }
+    }
+    true
+}

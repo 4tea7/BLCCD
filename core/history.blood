@@ -1,0 +1,265 @@
+namespace rrf.history
+
+// History and autocomplete. Storage is the host's business (one file); ranking is
+// policy, and it belongs here so the same query gives the same list everywhere.
+
+pub struct Entry {
+    pub url: str
+    pub title: str
+    pub visited_at: u64
+    pub visits: u32
+}
+
+pub const empty_title: str = "(no title)"
+
+fn parse_entries(text: str) -> Vec<Entry> {
+    let lines = text.split("\n")
+    let out = Vec.with_capacity<Entry>(lines.len())
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        if line.len() == 0 {
+            continue
+        }
+        let url = rrf.util.field(line, 0)
+        if url.len() == 0 {
+            continue
+        }
+        let title = rrf.util.field(line, 1)
+        let visited = rrf.util.field(line, 2)
+        let visits = rrf.util.field(line, 3)
+        out.push(Entry {
+            url: url.clone(),
+            title: title.clone(),
+            visited_at: try { std.num.parse_u64(visited)? } catch { _ => 0u64 },
+            visits: try { std.num.parse_u32(visits)? } catch { _ => 1u32 },
+        })
+    }
+    out
+}
+
+/// Re-serialise what was parsed, dropping junk lines.
+fn serialize(entries: Vec<Entry>) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(entries.len() * 48u64)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if i > 0 {
+            std.text.push(mut out, "\n")
+        }
+        let title = if e.title.len() == 0 { empty_title.clone() } else { e.title.clone() }
+        std.text.push(mut out, "${e.url}\t${title}\t${e.visited_at}\t${e.visits}")
+    }
+    out
+}
+
+/// Higher is better. Prefix hits beat scattered hits; recency breaks ties.
+fn score(e: Entry, query: str, now: u64) -> i32 {
+    let q = rrf.util.lower(query)
+    let url = rrf.util.lower(e.url)
+    let title = rrf.util.lower(e.title)
+    let base: i32 = 0
+    if std.text.starts_with(url, "https://${q}") || std.text.starts_with(url, "http://${q}") {
+        base = 1200
+    } else if std.text.starts_with(url, q) {
+        base = 1000
+    } else if std.text.contains(url, q) {
+        base = 500
+    } else if std.text.starts_with(title, q) {
+        base = 700
+    } else if std.text.contains(title, q) {
+        base = 300
+    } else {
+        base = 0
+    }
+    if base == 0 {
+        return 0
+    }
+    let visit_bonus = rrf.util.clamp_i32(e.visits.to_f64().to_i32(), 0, 40) * 5
+    let age_seconds = if now > e.visited_at { now - e.visited_at } else { 0u64 }
+    let recency: i32 = if age_seconds < 3600u64 {
+        200
+    } else if age_seconds < 86400u64 {
+        120
+    } else if age_seconds < 604800u64 {
+        60
+    } else if age_seconds < 2592000u64 {
+        20
+    } else {
+        0
+    }
+    base + visit_bonus + recency
+}
+
+/// `url\ttitle` lines, best first. History files are small, but keeping only the
+/// top `limit` while scanning means no full sort and no scratch allocation.
+pub fn suggest(text: str, query: str, now: u64, limit: i32) -> str fails { std.Malformed, std.NotFound } {
+    if limit <= 0 {
+        return ""
+    }
+    let cap = limit.to_f64().to_u64()
+    let entries = parse_entries(text)
+    let top = Vec.with_capacity<Entry>(cap)
+    let scores = Vec.with_capacity<i32>(cap)
+    for i in 0..entries.len() {
+        let candidate = entries[i].clone()
+        let s = score(candidate.clone(), query.clone(), now)
+        if s <= 0 {
+            continue
+        }
+        let at = top.len()
+        let j = 0
+        while j < top.len() {
+            if s > scores[j] {
+                at = j
+                break
+            }
+            j = j + 1
+        }
+        if at >= cap {
+            continue
+        }
+        top.insert(at, move candidate)?
+        scores.insert(at, move s)?
+        if top.len() > cap {
+            top.pop()?
+            scores.pop()?
+        }
+    }
+    let out = std.text.with_capacity(512)
+    for k in 0..top.len() {
+        if k > 0 {
+            std.text.push(mut out, "\n")
+        }
+        let entry = top[k].clone()
+        let title = if entry.title.len() == 0 {
+            rrf.text.display_url(entry.url.clone())?
+        } else {
+            entry.title.clone()
+        }
+        std.text.push(mut out, "${entry.url}\t${title}")
+    }
+    out
+}
+
+/// The most-visited hosts, one per line, for the start page.
+pub fn top_sites(text: str, limit: i32) -> str fails { std.Malformed } {
+    let entries = parse_entries(text)
+    let hosts = Vec.with_capacity<str>(16)
+    let counts = Vec.with_capacity<i64>(16)
+    for i in 0..entries.len() {
+        let host = rrf.urlx.registrable(rrf.urlx.host_of_lossy(entries[i].url.clone()))
+        if host.len() == 0 {
+            continue
+        }
+        let found = false
+        for j in 0..hosts.len() {
+            if hosts[j] == host {
+                counts[j] = counts[j] + entries[i].visits.to_f64().to_i64()
+                found = true
+            }
+        }
+        if !found {
+            hosts.push(host.clone())
+            counts.push(entries[i].visits.to_f64().to_i64())
+        }
+    }
+    let order = Vec.with_capacity<str>(hosts.len())
+    let used = Vec.with_capacity<bool>(hosts.len())
+    for i in 0..hosts.len() {
+        order.push(hosts[i].clone())
+        used.push(false)
+    }
+    // Selection sort by count, descending.
+    let sorted = Vec.with_capacity<str>(hosts.len())
+    let placed: i32 = 0
+    while placed < limit && sorted.len() < hosts.len() {
+        let best: i32 = -1
+        let best_count: i64 = 0
+        for j in 0..hosts.len() {
+            if used[j] {
+                continue
+            }
+            if best < 0 || counts[j] > best_count {
+                best = j.to_f64().to_i32()
+                best_count = counts[j]
+            }
+        }
+        if best < 0 {
+            break
+        }
+        used[best.to_f64().to_u64()] = true
+        sorted.push(hosts[best.to_f64().to_u64()].clone())
+        placed = placed + 1
+    }
+    let out = std.text.with_capacity(256)
+    for i in 0..sorted.len() {
+        if i > 0 {
+            std.text.push(mut out, "\n")
+        }
+        std.text.push(mut out, sorted[i].clone())
+    }
+    out
+}
+
+/// Canonical record line for a visit.
+pub fn record_line(url: str, title: str, visited_at: u64, visits: u32) -> str fails { std.Malformed } {
+    let clean_title = if title.len() == 0 { empty_title.clone() } else { rrf.text.short_title(title, 120)? }
+    "${url}\t${clean_title}\t${visited_at}\t${visits}"
+}
+
+/// Drop entries older than `cutoff` and the oldest beyond `keep`.
+pub fn prune(text: str, cutoff: u64, keep: i32) -> str fails { std.Malformed } {
+    let entries = parse_entries(text)
+    let kept = Vec.with_capacity<Entry>(entries.len())
+    for i in 0..entries.len() {
+        if entries[i].visited_at >= cutoff {
+            kept.push(entries[i].clone())
+        }
+    }
+    let trimmed = if kept.len().to_f64().to_i32() > keep {
+        let start = kept.len() - keep.to_f64().to_u64()
+        let slice = Vec.with_capacity<Entry>(keep.to_f64().to_u64())
+        let i = start
+        while i < kept.len() {
+            slice.push(kept[i].clone())
+            i = i + 1
+        }
+        slice
+    } else {
+        kept.clone()
+    }
+    serialize(trimmed)?
+}
+
+/// Netscape bookmark file, which every desktop browser can import.
+pub fn bookmarks_html(lines: str) -> str fails { std.Malformed } {
+    let entries = parse_entries(lines)
+    let out = std.text.with_capacity(1024)
+    std.text.push(mut out, "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n")
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let title = if e.title.len() == 0 { e.url.clone() } else { e.title.clone() }
+        std.text.push(mut out, "    <DT><A HREF=\"${escape_html(e.url.clone())}\">${escape_html(title)}</A>\n")
+    }
+    std.text.push(mut out, "</DL><p>\n")
+    out
+}
+
+fn escape_html(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8)
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 38 {
+            std.text.push(mut out, "&amp;")
+        } else if b == 60 {
+            std.text.push(mut out, "&lt;")
+        } else if b == 62 {
+            std.text.push(mut out, "&gt;")
+        } else if b == 34 {
+            std.text.push(mut out, "&quot;")
+        } else {
+            std.text.push(mut out, s[i..i + 1].clone())
+        }
+    }
+    out
+}

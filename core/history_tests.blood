@@ -1,0 +1,54 @@
+namespace rrf.history.tests
+
+fn sample() -> str {
+    "https://news.ycombinator.com/\tHacker News\t1700000000\t12\nhttps://rust-lang.org/\tRust\t1700000100\t30\nhttps://example.com/rust-tips\tRust tips\t1700000200\t2\nhttps://example.com/other\tOther\t1700000300\t1"
+}
+
+test "ranking prefers prefixes, frequency and recency" {
+    let out = rrf.history.suggest(sample(), "rust", 1700000400, 3) ?
+    let lines = out.split("\n")
+    assert lines.len() >= 2
+    assert lines[0].starts_with("https://rust-lang.org/")
+    assert out.contains("example.com/rust-tips")
+    assert !out.contains("news.ycombinator.com")
+}
+
+test "recency breaks ties" {
+    let stale = "https://a.example/x\tAlpha\t1600000000\t1\nhttps://b.example/x\tBeta\t1700000000\t1"
+    let out = rrf.history.suggest(stale, "x", 1700000100, 1) ?
+    assert out.starts_with("https://b.example")
+}
+
+test "no matches means no suggestions" {
+    assert rrf.history.suggest(sample(), "zzzz", 1700000400, 5) ? == ""
+}
+
+test "top sites fold subdomains into registrable domains" {
+    let text = "https://a.example.com/x\tA\t1\t5\nhttps://b.example.com/x\tB\t1\t7\nhttps://other.test/x\tC\t1\t2"
+    let out = rrf.history.top_sites(text, 2) ?
+    let lines = out.split("\n")
+    assert lines[0] == "example.com"
+    assert lines[1] == "other.test"
+}
+
+test "record lines are canonical" {
+    let line = rrf.history.record_line("https://example.com/", "", 1700000000, 1) ?
+    assert line == "https://example.com/\t(no title)\t1700000000\t1"
+}
+
+test "prune drops old and excess entries" {
+    let text = "https://a.example/\tA\t100\t1\nhttps://b.example/\tB\t200\t1\nhttps://c.example/\tC\t300\t1"
+    let kept = rrf.history.prune(text, 150, 10) ?
+    assert !kept.contains("a.example")
+    assert kept.contains("b.example")
+    let capped = rrf.history.prune(text, 0, 2) ?
+    assert !capped.contains("a.example")
+    assert capped.contains("c.example")
+}
+
+test "bookmarks export is importable html" {
+    let html = rrf.history.bookmarks_html("https://example.com/?a=1&b=2\tExample & Co\t1\t1") ?
+    assert html.contains("<!DOCTYPE NETSCAPE-Bookmark-file-1>")
+    assert html.contains("&amp;")
+    assert !html.contains("a=1&b=2")
+}

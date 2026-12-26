@@ -1,0 +1,66 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; }
+  body { margin:0; font:13px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: transparent; color: #e8f1f8; }
+  header { padding: 12px 14px 8px; }
+  h1 { font-size: 13px; margin: 0; letter-spacing: .04em; text-transform: uppercase; opacity: .7; }
+  .row { display:flex; gap:8px; padding: 0 14px 10px; }
+  input { flex:1; padding:8px 10px; border-radius:8px; border:1px solid #2b3947;
+          background:#131c25; color:#e8f1f8; font-size:12px; }
+  button { padding:8px 12px; border-radius:8px; border:0; background:#35b79a; color:#06231c;
+           font-weight:700; font-size:12px; }
+  ul { list-style:none; margin:0; padding: 0 8px 12px; }
+  li { display:flex; align-items:center; gap:8px; padding:8px 6px; border-bottom:1px solid #1d2731; }
+  li:last-child { border-bottom:0; }
+  a { color:#8fd7ff; text-decoration:none; font-size:12px; flex:1;
+      overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .x { color:#7f8f9c; font-size:11px; cursor:pointer; }
+  .empty { padding: 4px 16px 16px; opacity:.6; font-size:12px; }
+</style></head>
+<body>
+<header><h1>Reading List</h1></header>
+<div class="row">
+  <input id="url" placeholder="https://example.com/article">
+  <button id="add">Add</button>
+</div>
+<ul id="list"></ul>
+<div class="empty" id="empty">Nothing saved yet.</div>
+<script src="../shim.js"></script>
+<script>
+  var KEY = "reading_list";
+  function render(items) {
+    var list = document.getElementById("list");
+    var empty = document.getElementById("empty");
+    list.innerHTML = "";
+    empty.style.display = items.length ? "none" : "block";
+    items.forEach(function (it, i) {
+      var li = document.createElement("li");
+      var a = document.createElement("a");
+      a.href = it.url; a.textContent = it.url;
+      var x = document.createElement("span");
+      x.className = "x"; x.textContent = "remove";
+      x.onclick = function () {
+        items.splice(i, 1);
+        chrome.storage.local.set({ reading_list: items }, function () { render(items); });
+      };
+      li.appendChild(a); li.appendChild(x); list.appendChild(li);
+    });
+  }
+  chrome.storage.local.get([KEY], function (data) {
+    render(data[KEY] || []);
+  });
+  document.getElementById("add").onclick = function () {
+    var input = document.getElementById("url");
+    var url = input.value.trim();
+    if (!url) return;
+    chrome.storage.local.get([KEY], function (data) {
+      var items = data[KEY] || [];
+      items.unshift({ url: url, at: Date.now() });
+      chrome.storage.local.set({ reading_list: items }, function () { input.value = ""; render(items); });
+    });
+  };
+</script>
+</body></html>

@@ -1,0 +1,84 @@
+namespace rrf.omnibox.tests
+
+fn kind_of(raw: str) -> str fails { std.Malformed } {
+    let c = rrf.omnibox.classify(raw)?
+    match c.kind {
+        .Url => "url",
+        .Search => "search",
+        .Command => "command",
+        _ => "empty",
+    }
+}
+
+test "blank input is empty" {
+    assert kind_of("") ? == "empty"
+    assert kind_of("   \t ") ? == "empty"
+}
+
+test "addresses are recognised" {
+    assert kind_of("example.com") ? == "url"
+    assert kind_of("example.com/deep/path?q=1") ? == "url"
+    assert kind_of("https://example.com") ? == "url"
+    assert kind_of("localhost:8080") ? == "url"
+    assert kind_of("192.168.1.1") ? == "url"
+    assert kind_of("news.ycombinator.com") ? == "url"
+    assert kind_of("example.co.uk") ? == "url"
+}
+
+test "queries stay queries" {
+    assert kind_of("how do i install android") ? == "search"
+    assert kind_of("rust") ? == "search"
+    assert kind_of("two words.com") ? == "search"
+    assert kind_of("thing.notarealtld") ? == "search"
+}
+
+test "colons are commands" {
+    let c = rrf.omnibox.classify(":Themes")?
+    assert kind_of(":Themes") ? == "command"
+    assert c.target == "themes"
+    assert kind_of(":  QUAD ") ? == "command"
+}
+
+test "javascript urls from the bar are searched, not run" {
+    assert kind_of("javascript:alert(1)") ? == "search"
+}
+
+test "urls are normalised on the way out" {
+    assert rrf.omnibox.classify("Example.COM:443/x")?.target == "https://example.com/x"
+    assert rrf.omnibox.classify("localhost:8080")?.target == "http://localhost:8080/"
+}
+
+test "search urls percent-encode and use the template" {
+    assert rrf.omnibox.search_url("c++ & rust?", rrf.omnibox.default_template())?
+        == "https://duckduckgo.com/?q=c%2B%2B+%26+rust%3F"
+    assert rrf.omnibox.search_url("cats", "https://www.google.com/search?q=%s")?
+        == "https://www.google.com/search?q=cats"
+    // A template without %s falls back to the default engine rather than eating the query.
+    assert rrf.omnibox.search_url("cats", "https://broken.example/no-placeholder")?
+        == "https://duckduckgo.com/?q=cats"
+}
+
+test "resolve gives the loadable url" {
+    assert rrf.omnibox.resolve("example.com", rrf.omnibox.default_template())?
+        == "https://example.com/"
+    assert rrf.omnibox.resolve("hello world", rrf.omnibox.default_template())?
+        == "https://duckduckgo.com/?q=hello+world"
+    assert rrf.omnibox.resolve(":themes", rrf.omnibox.default_template())? == ""
+}
+
+test "wire form and display" {
+    let wire = rrf.omnibox.wire(rrf.omnibox.classify("example.com")?) ?
+    let parts = wire.split("\n")
+    assert parts[0] == "url"
+    assert parts[1] == "https://example.com/"
+    assert rrf.omnibox.display_for("https://www.example.com/") ? == "example.com"
+    assert rrf.omnibox.display_for("plain search text") ? == "plain search text"
+}
+
+test "engines are listed with templates" {
+    let wire = rrf.omnibox.engines_wire() ?
+    let lines = wire.split("\n")
+    assert lines.len() >= 6
+    assert lines[0].starts_with("DuckDuckGo\t")
+    assert wire.contains("%s")
+}

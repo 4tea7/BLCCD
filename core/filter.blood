@@ -1,0 +1,575 @@
+namespace rrf.filter
+
+// Adblock-style filter rules: parsing, matching, and cosmetic hiding.
+//
+// RRF shipped a hand-rolled EasyList subset in Rust. This is the same idea done as
+// a real engine: rules are parsed once into a flat structure, exceptions outrank
+// blocks, and cosmetic selectors are generated per document rather than globally.
+//
+// Supported syntax: `||host^`, leading/trailing `|` anchors, `*` wildcards, the `^`
+// separator, `@@` exceptions, `##` / `#@#` cosmetic rules, and the `$domain=`,
+// `$script`-style option lists that actually change behaviour on the web.
+
+pub enum Action {
+    Block
+    Allow
+    Hide
+    None
+}
+
+pub struct Rule {
+    /// Original line, kept for the rule inspector.
+    pub raw: str
+    pub pattern: str
+    /// `@@` exception.
+    pub allow: bool
+    /// Cosmetic (`##`) rule.
+    pub hide: bool
+    pub selector: str
+    /// `$domain=` value, `|`-separated, entries may start with `~`.
+    pub domains: str
+    /// `$script,image` style list, `,`-separated, entries may start with `~`.
+    pub kinds: str
+    pub host_anchor: bool
+    pub start_anchor: bool
+    pub end_anchor: bool
+}
+
+pub struct RuleSet {
+    pub rules: Vec<Rule>
+    /// Rules that survived parsing, split for the statistics line.
+    pub networks: i32
+    pub cosmetics: i32
+}
+
+fn empty_rule(raw: str) -> Rule {
+    Rule {
+        raw: raw.clone(),
+        pattern: "".clone(),
+        allow: false,
+        hide: false,
+        selector: "".clone(),
+        domains: "".clone(),
+        kinds: "".clone(),
+        host_anchor: false,
+        start_anchor: false,
+        end_anchor: false,
+    }
+}
+
+fn is_separator(b: u8) -> bool {
+    b == 58 || b == 47 || b == 63 || b == 35 || b == 38 || b == 61 || b == 37
+}
+
+/// Does `pattern` match `text` starting at `start`? `*` spans anything, `^` is the
+/// separator class, and a trailing `^` also matches end-of-text.
+fn wildcard_at(pattern: str, text: str, start: u64, require_end: bool) -> bool {
+    let p = 0
+    let t = start
+    let star_p: i64 = -1
+    let star_t = start
+    let pat = std.bytes.of_str(pattern)
+    let txt = std.bytes.of_str(text)
+    while t < txt.len() {
+        let unbounded = p >= pat.len()
+        if unbounded && !require_end {
+            // The pattern is spent and the text is not: a match, unless the rule
+            // is anchored to the end of the URL.
+            return true
+        }
+        if !unbounded {
+            let pc = pat[p]
+            if pc == 42 {
+                star_p = p.to_f64().to_i64()
+                star_t = t
+                p = p + 1
+                continue
+            }
+            if pc == 94 {
+                if is_separator(txt[t]) {
+                    p = p + 1
+                    t = t + 1
+                    continue
+                }
+                if star_p >= 0 {
+                    let back = star_p.to_f64().to_u64()
+                    p = back + 1
+                    star_t = star_t + 1
+                    t = star_t
+                    continue
+                }
+                return false
+            }
+            if pc == txt[t] {
+                p = p + 1
+                t = t + 1
+                continue
+            }
+        }
+        if star_p >= 0 {
+            let back = star_p.to_f64().to_u64()
+            p = back + 1
+            star_t = star_t + 1
+            t = star_t
+            continue
+        }
+        return false
+    }
+    if require_end && t < txt.len() {
+        return false
+    }
+    // Trailing wildcards and separators may match nothing: `ads^` matches `ads`.
+    while p < pat.len() {
+        let pc = pat[p]
+        if pc != 42 && pc != 94 {
+            return false
+        }
+        p = p + 1
+    }
+    true
+}
+
+/// Full glob match: `*` spans anything, and the whole text must be consumed.
+pub fn glob(pattern: str, text: str) -> bool {
+    if pattern.len() == 0 {
+        return text.len() == 0
+    }
+    wildcard_at(pattern, text, 0, true)
+}
+
+fn contains_pattern(pattern: str, text: str) -> bool {
+    if pattern.len() == 0 {
+        return true
+    }
+    if text.len() == 0 {
+        return false
+    }
+    let start = 0
+    while start <= text.len() {
+        if wildcard_at(pattern, text, start, false) {
+            return true
+        }
+        start = start + 1
+    }
+    false
+}
+
+/// End-anchored match: the pattern has to consume the tail of `text`.
+fn suffix_pattern(pattern: str, text: str) -> bool {
+    if pattern.len() == 0 {
+        return true
+    }
+    if text.len() == 0 {
+        return false
+    }
+    let start = 0
+    while start <= text.len() {
+        if wildcard_at(pattern, text, start, true) {
+            return true
+        }
+        start = start + 1
+    }
+    false
+}
+
+fn first_delimiter(pattern: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(pattern)
+    let i = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 47 || b == 94 || b == 42 {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// `domain=` entries: `example.com`, `~excluded.com`.
+fn domain_allows(domains: str, document_host: str) -> bool {
+    if domains.len() == 0 {
+        return true
+    }
+    let host = rrf.util.lower(document_host)
+    let parts = domains.split("|")
+    let included = false
+    let has_includes = false
+    let excluded = false
+    for i in 0..parts.len() {
+        let entry = rrf.util.lower(parts[i])
+        if entry.len() == 0 {
+            continue
+        }
+        if std.text.starts_with(entry, "~") {
+            let bare = entry[1..].clone()
+            if host_matches(bare, host) {
+                excluded = true
+            }
+        } else {
+            has_includes = true
+            if host_matches(entry, host) {
+                included = true
+            }
+        }
+    }
+    if excluded {
+        return false
+    }
+    if has_includes {
+        return included
+    }
+    true
+}
+
+/// `host` equals `want` or is a subdomain of it.
+fn host_matches(want: str, host: str) -> bool {
+    if want == host {
+        return true
+    }
+    let suffix = ".${want}"
+    std.text.ends_with(host, suffix)
+}
+
+fn kind_allows(kinds: str, kind: str) -> bool {
+    if kinds.len() == 0 {
+        return true
+    }
+    let parts = kinds.split(",")
+    let positive = false
+    let positive_hit = false
+    for i in 0..parts.len() {
+        let entry = parts[i]
+        if std.text.starts_with(entry, "~") {
+            if entry[1..].clone() == kind {
+                return false
+            }
+        } else {
+            positive = true
+            if entry == kind {
+                positive_hit = true
+            }
+        }
+    }
+    if positive {
+        return positive_hit
+    }
+    true
+}
+
+/// Split `pattern$options` into the matching part and its options.
+fn split_options(body: str) -> (str, str) fails { std.Malformed } {
+    match rrf.text.last_index_of(body, 36) {
+        .Some(dollar) => (body[0..dollar].clone(), body[dollar + 1..].clone()),
+        .None => (body.clone(), "".clone()),
+    }
+}
+
+fn parse_options(rule: Rule, options: str) -> Rule fails { std.Malformed } {
+    let domains = "".clone()
+    let kinds = "".clone()
+    let parts = options.split(",")
+    for i in 0..parts.len() {
+        let option = rrf.util.lower(parts[i])
+        if std.text.starts_with(option, "domain=") {
+            domains = option[7..].clone()
+            continue
+        }
+        if option.len() == 0 {
+            continue
+        }
+        if is_resource_kind(option) {
+            if kinds.len() == 0 {
+                kinds = option.clone()
+            } else {
+                kinds = "${kinds},${option}"
+            }
+        }
+        // Options that do not change matching (third-party, important, popup, …)
+        // are accepted and ignored rather than rejected: refusing a whole rule over
+        // them would silently weaken blocking.
+    }
+    Rule {
+        raw: rule.raw.clone(),
+        pattern: rule.pattern.clone(),
+        allow: rule.allow,
+        hide: rule.hide,
+        selector: rule.selector.clone(),
+        domains: domains.clone(),
+        kinds: kinds.clone(),
+        host_anchor: rule.host_anchor,
+        start_anchor: rule.start_anchor,
+        end_anchor: rule.end_anchor,
+    }
+}
+
+fn is_resource_kind(option: str) -> bool {
+    let bare = if std.text.starts_with(option, "~") { option[1..].clone() } else { option.clone() }
+    bare == "script" || bare == "image" || bare == "stylesheet" || bare == "xhr" ||
+        bare == "frame" || bare == "subdocument" || bare == "document" ||
+        bare == "ping" || bare == "media" || bare == "font" || bare == "object" ||
+        bare == "websocket" || bare == "other"
+}
+
+/// Parse one list line into a rule, or `None` for comments and junk.
+fn parse_line(line: str) -> Option<Rule> fails { std.Malformed } {
+    let text = std.text.trim(line)
+    if text.len() == 0 {
+        return Option.None
+    }
+    if std.text.starts_with(text, "!") || std.text.starts_with(text, "[") {
+        return Option.None
+    }
+    // Cosmetic rules: `example.com##.ad`, global `##.ad`, exception `#@#`.
+    if std.text.contains(text, "#@#") {
+        let split = rrf.text.last_index_of_str(text, "#@#") ?? 0
+        let rule = empty_rule(text)
+        rule.hide = true
+        rule.allow = true
+        rule.domains = rrf.util.lower(text[0..split].clone())
+        rule.selector = std.text.trim(text[split + 3..].clone())
+        return Option.Some(rule)
+    }
+    if std.text.contains(text, "##") {
+        let split = rrf.text.last_index_of_str(text, "##") ?? 0
+        let rule = empty_rule(text)
+        rule.hide = true
+        rule.domains = rrf.util.lower(text[0..split].clone())
+        rule.selector = std.text.trim(text[split + 2..].clone())
+        return Option.Some(rule)
+    }
+    if std.text.contains(text, "#?#") || std.text.contains(text, "#$#") {
+        return Option.None
+    }
+    let (body, options) = split_options(text)?
+    let (without_allow, allow) = if std.text.starts_with(body, "@@") {
+        (body[2..].clone(), true)
+    } else {
+        (body.clone(), false)
+    }
+    let (after_host, host_anchor) = if std.text.starts_with(without_allow, "||") {
+        (without_allow[2..].clone(), true)
+    } else {
+        (without_allow.clone(), false)
+    }
+    let (after_start, start_anchor) = if !host_anchor && std.text.starts_with(after_host, "|") {
+        (after_host[1..].clone(), true)
+    } else {
+        (after_host.clone(), false)
+    }
+    let (pattern, end_anchor) = if std.text.ends_with(after_start, "|") && after_start.len() > 1 {
+        (after_start[0..after_start.len() - 1].clone(), true)
+    } else {
+        (after_start.clone(), false)
+    }
+    let rule = empty_rule(text)
+    rule.pattern = pattern.clone()
+    rule.allow = allow
+    rule.host_anchor = host_anchor
+    rule.start_anchor = start_anchor
+    rule.end_anchor = end_anchor
+    if pattern.len() == 0 {
+        return Option.None
+    }
+    Option.Some(parse_options(rule, options)?)
+}
+
+/// Compile a filter list. Unparseable lines are skipped, never fatal.
+pub fn parse_list(text: str) -> RuleSet fails { std.Malformed } {
+    let lines = text.split("\n")
+    let rules = Vec.with_capacity<Rule>(lines.len())
+    let networks: i32 = 0
+    let cosmetics: i32 = 0
+    for i in 0..lines.len() {
+        match parse_line(lines[i])? {
+            .Some(rule) => {
+                if rule.hide {
+                    cosmetics = cosmetics + 1
+                } else {
+                    networks = networks + 1
+                }
+                rules.push(rule)
+            }
+            .None => {}
+        }
+    }
+    RuleSet { rules: rules.clone(), networks: networks, cosmetics: cosmetics }
+}
+
+pub fn parse(text: str) -> RuleSet fails { std.Malformed } {
+    parse_list(text)?
+}
+
+pub fn wire(set: RuleSet) -> str {
+    "${set.networks}\t${set.cosmetics}\t${set.rules.len()}"
+}
+
+/// Does a network rule match this request?
+fn matches(rule: Rule, url: str, kind: str, document_host: str) -> bool {
+    if rule.hide {
+        return false
+    }
+    if !domain_allows(rule.domains.clone(), document_host) {
+        return false
+    }
+    if !kind_allows(rule.kinds.clone(), kind) {
+        return false
+    }
+    let lowered = rrf.util.lower(url)
+    let pattern = rrf.util.lower(rule.pattern.clone())
+    if rule.host_anchor {
+        let host = rrf.util.lower(rrf.urlx.host_of_lossy(lowered))
+        if host.len() == 0 {
+            return false
+        }
+        match first_delimiter(pattern) {
+            .Some(split) => {
+                let want_host = strip_wildcard_prefix(pattern[0..split].clone())
+                if !host_matches(want_host, host) {
+                    return false
+                }
+                let remainder = pattern[split..].clone()
+                let path = try { rrf.urlx.path_suffix(lowered)? } catch { _ => "/".clone() }
+                let path_and_query = "${path}"
+                if rule.end_anchor {
+                    return suffix_pattern(remainder, path_and_query)
+                }
+                return contains_pattern(remainder, path_and_query)
+            }
+            .None => {
+                let want_host = strip_wildcard_prefix(pattern)
+                return host_matches(want_host, host)
+            }
+        }
+    }
+    if rule.start_anchor {
+        // `|` anchors the match to byte 0: it must not match mid-query.
+        return wildcard_at(pattern, lowered, 0, rule.end_anchor)
+    }
+    if rule.end_anchor {
+        return suffix_pattern(strip_host_terminator(pattern), lowered)
+    }
+    contains_pattern(pattern, lowered)
+}
+
+fn strip_host_terminator(host: str) -> str {
+    let end = host.len()
+    while end > 0 {
+        let last = host[end - 1..end].clone()
+        if last == "^" || last == "*" || last == "|" {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    host[0..end].clone()
+}
+
+fn strip_wildcard_prefix(host: str) -> str {
+    let text = host.clone()
+    if std.text.starts_with(text, "*.") {
+        return text[2..].clone()
+    }
+    text
+}
+
+/// Match a pattern against `path`, honouring a trailing `|` anchor.
+fn wildcard_path(pattern: str, path: str, end_anchor: bool) -> bool {
+    let matches_anywhere = contains_pattern(pattern.clone(), path)
+    if !end_anchor {
+        return matches_anywhere
+    }
+    // Anchored at the end: the match has to finish with the last byte of `path`.
+    if path.len() == 0 {
+        return pattern.len() == 0
+    }
+    if !matches_anywhere {
+        return false
+    }
+    // Cheap but honest check: the pattern's last literal byte must end the path.
+    let trimmed = if std.text.ends_with(pattern, "^") {
+        pattern[0..pattern.len() - 1].clone()
+    } else {
+        pattern.clone()
+    }
+    if trimmed.len() == 0 {
+        return true
+    }
+    let tail = trimmed[trimmed.len() - 1..].clone()
+    std.text.ends_with(path, tail)
+}
+
+/// The decision for one request. Exceptions outrank blocks, always.
+pub fn decide(set: RuleSet, url: str, kind: str, document_host: str) -> Action fails { std.Malformed } {
+    let i = 0
+    while i < set.rules.len() {
+        let rule = set.rules[i]
+        if rule.allow && !rule.hide && matches(rule, url, kind, document_host) {
+            return Action.Allow
+        }
+        i = i + 1
+    }
+    let j = 0
+    while j < set.rules.len() {
+        let rule = set.rules[j]
+        if !rule.allow && !rule.hide && matches(rule, url, kind, document_host) {
+            return Action.Block
+        }
+        j = j + 1
+    }
+    Action.None
+}
+
+/// Cosmetic CSS for one document: `##` selectors whose domains apply, minus
+/// `#@#` exceptions for that host.
+pub fn cosmetic_css(set: RuleSet, document_host: str) -> str fails { std.Malformed } {
+    let host = rrf.util.lower(document_host)
+    let keep = Vec.with_capacity<str>(set.rules.len())
+    let drop = Vec.with_capacity<str>(8)
+    for i in 0..set.rules.len() {
+        let rule = set.rules[i]
+        if !rule.hide {
+            continue
+        }
+        if !domain_allows(rule.domains.clone(), host) {
+            continue
+        }
+        if rule.selector.len() == 0 {
+            continue
+        }
+        if rule.allow {
+            drop.push(rule.selector.clone())
+        } else {
+            keep.push(rule.selector.clone())
+        }
+    }
+    let out = std.text.with_capacity(256)
+    let written: i32 = 0
+    for i in 0..keep.len() {
+        let selector = keep[i]
+        let excepted = false
+        for j in 0..drop.len() {
+            if drop[j] == selector {
+                excepted = true
+            }
+        }
+        if excepted {
+            continue
+        }
+        if written > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, selector.clone())
+        written = written + 1
+    }
+    if written == 0 {
+        return ""
+    }
+    "${out}{display:none!important}"
+}
+
+/// Cosmetic wire form for a document: `selectors\ncss`.
+pub fn cosmetic_wire(set: RuleSet, document_url: str) -> str fails { std.Malformed } {
+    let host = rrf.urlx.host_of_lossy(document_url)
+    let css = cosmetic_css(set, host)?
+    css
+}

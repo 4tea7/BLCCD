@@ -1,0 +1,245 @@
+namespace rrf.text
+
+// String handling for the browser core: percent coding, ASCII folding, and the
+// small formatting helpers the omnibox and panels need.
+//
+// Everything is byte-wise on purpose. Hostnames, schemes and header-ish values are
+// ASCII, and staying on bytes keeps these helpers allocation-cheap on the request
+// path where the blocker calls them.
+
+/// `a` such that `a`..=`z`/`A`..=`Z`/`0`..=`9` never needs escaping (RFC 3986).
+fn is_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 45 || b == 46 || b == 95 || b == 126
+}
+
+/// Percent-encode a query value. Spaces become `+` when `plus_for_space`, which is
+/// what search templates expect; paths want `%20` instead.
+pub fn percent_encode(s: str, plus_for_space: bool) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.text.with_capacity(src.len() + 8)
+    for i in 0..src.len() {
+        let b = src[i]
+        if is_unreserved(b) {
+            std.text.push(mut out, s[i..i + 1].clone())
+        } else if b == 32 && plus_for_space {
+            std.text.push(mut out, "+")
+        } else {
+            std.text.push(mut out, "%")
+            rrf.util.push_hex_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// Hex pair at `i` when the bytes there are a well-formed `%XX` escape.
+fn hex_pair_at(src: [u8], i: u64) -> Option<u8> {
+    if i + 2 >= src.len() {
+        return Option.None
+    }
+    if src[i] != 37 {
+        return Option.None
+    }
+    let hi = rrf.util.hex_digit_value(src[i + 1])
+    let lo = rrf.util.hex_digit_value(src[i + 2])
+    if hi < 0 || lo < 0 {
+        return Option.None
+    }
+    let value = hi * 16 + lo
+    Option.Some(value.to_f64().to_u8())
+}
+
+/// Decode `%41` and `+` sequences. Malformed escapes are left verbatim rather than
+/// rejected: a bad URL typed into the bar should still be searchable.
+pub fn percent_decode(s: str, plus_for_space: bool) -> str fails { std.Malformed } {
+    let bytes = std.bytes.of_str(s)
+    let src = bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i = 0
+    while i < src.len() {
+        let b = src[i]
+        match hex_pair_at(src, i) {
+            .Some(value) => {
+                out.push_byte(value)
+                i = i + 3
+            }
+            .None => {
+                if b == 43 && plus_for_space {
+                    out.push_byte(32)
+                } else {
+                    out.push_byte(b)
+                }
+                i = i + 1
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out)?
+}
+
+/// True when every byte is a hostname byte (`a-z`, `0-9`, `-`, `.`, `_`).
+pub fn is_host_charset(s: str) -> bool {
+    let src = std.bytes.of_str(s)
+    if src.len() == 0 {
+        return false
+    }
+    for i in 0..src.len() {
+        let b = src.get(i) ?? 0
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+            b == 45 || b == 46 || b == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Collapse runs of ASCII whitespace into single spaces and trim the ends.
+pub fn collapse_spaces(s: str) -> str fails { std.Malformed } {
+    let parts = s.split_whitespace()
+    let out = std.text.with_capacity(s.len())
+    for i in 0..parts.len() {
+        let part = parts.get(i) ?? ""
+        if i > 0 {
+            std.text.push(mut out, " ")
+        }
+        std.text.push(mut out, part.clone())
+    }
+    out
+}
+
+/// Cut to at most `max` bytes without splitting a UTF-8 sequence.
+pub fn truncate_bytes(move s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let cut = std.bytes.utf8_safe_prefix_len(std.bytes.of_str(s), max)
+    s[0..cut].clone()
+}
+
+/// A one-line title for a tab: whitespace collapsed, cut on a word boundary.
+pub fn short_title(title: str, max: u64) -> str fails { std.Malformed } {
+    let clean = collapse_spaces(title)?
+    if clean.len() <= max {
+        return clean
+    }
+    let head = truncate_bytes(move clean, max)
+    // Prefer breaking at the last space so the label does not end mid-word.
+    let spaced = head.split(" ")
+    if spaced.len() <= 1 {
+        return "${head}…"
+    }
+    let kept = std.text.with_capacity(head.len())
+    for i in 0..spaced.len() - 1 {
+        let part = spaced.get(i) ?? ""
+        if i > 0 {
+            std.text.push(mut kept, " ")
+        }
+        std.text.push(mut kept, part.clone())
+    }
+    "${kept}…"
+}
+
+/// `example.com/x` for a full URL: scheme, `www.`, and a lone trailing slash dropped.
+pub fn display_url(url: str) -> str fails { std.Malformed } {
+    let text = std.text.trim(url)
+    if text.len() == 0 {
+        return ""
+    }
+    let body = if std.text.starts_with(text, "https://") {
+        text[8..].clone()
+    } else if std.text.starts_with(text, "http://") {
+        text[7..].clone()
+    } else {
+        text.clone()
+    }
+    let without_www = if std.text.starts_with(body, "www.") { body[4..].clone() } else { body.clone() }
+    let stripped = trim_trailing_slash(without_www)
+    stripped
+}
+
+fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 1 && std.text.ends_with(s[0..end], "/") {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+/// Display form for a bare host: `www.` dropped, nothing else touched.
+pub fn pretty_host(host: str) -> str fails { std.Malformed } {
+    let text = rrf.util.lower(host)
+    if std.text.starts_with(text, "www.") {
+        return text[4..].clone()
+    }
+    text
+}
+
+/// Snake-case a label for use as an id: `Dark Aero` -> `dark_aero`.
+pub fn slug(s: str) -> str fails { std.Malformed } {
+    let lowered = rrf.util.lower(s)
+    let src = std.bytes.of_str(lowered)
+    let out = std.text.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        let is_lower = b >= 97 && b <= 122
+        let is_digit = b >= 48 && b <= 57
+        if is_lower || is_digit {
+            std.text.push(mut out, lowered[i..i + 1].clone())
+        } else if out.len() > 0 && !std.text.ends_with(out, "_") {
+            std.text.push(mut out, "_")
+        }
+    }
+    let trailing = if std.text.ends_with(out, "_") { out[0..out.len() - 1].clone() } else { out.clone() }
+    trailing
+}
+
+/// Index of the last occurrence of `target`, or `None`.
+pub fn last_index_of(s: str, target: u8) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let found: Option<u64> = Option.None
+    let i = 0
+    while i < bytes.len() {
+        if bytes[i] == target {
+            found = Option.Some(i)
+        }
+        i = i + 1
+    }
+    found
+}
+
+/// Index of the last occurrence of `needle`, or `None`.
+pub fn last_index_of_str(s: str, needle: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let target = std.bytes.of_str(needle)
+    if target.len() == 0 || target.len() > bytes.len() {
+        return Option.None
+    }
+    let found: Option<u64> = Option.None
+    let i = 0
+    while i + target.len() <= bytes.len() {
+        let hit = true
+        for j in 0..target.len() {
+            if bytes[i + j] != target[j] {
+                hit = false
+            }
+        }
+        if hit {
+            found = Option.Some(i)
+        }
+        i = i + 1
+    }
+    found
+}
+
+/// Index of the first occurrence of `target`, or `None`.
+pub fn first_index_of(s: str, target: u8) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = 0
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}

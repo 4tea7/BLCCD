@@ -1,0 +1,364 @@
+namespace rrf.ext
+
+// Extensions: manifest validation, match patterns, and injection planning.
+//
+// The host reads `manifest.json` with the platform JSON parser and hands the core a
+// flat `key=value` wire — parsing JSON is not browser policy, deciding whether an
+// extension may touch a page is. Everything below is that decision.
+
+pub struct Manifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub manifest_version: str
+    /// Comma-separated API permissions.
+    pub permissions: str
+    /// `|`-separated match patterns for host access.
+    pub hosts: str
+    pub popup: str
+    pub content_js: str
+    pub content_css: str
+    /// `|`-separated patterns where content scripts run.
+    pub matches: str
+    pub run_at: str
+}
+
+pub struct Validation {
+    pub ok: bool
+    pub error: str
+    pub risk: str
+}
+
+fn blank_manifest() -> Manifest {
+    Manifest {
+        id: "".clone(),
+        name: "".clone(),
+        version: "".clone(),
+        manifest_version: "".clone(),
+        permissions: "".clone(),
+        hosts: "".clone(),
+        popup: "".clone(),
+        content_js: "".clone(),
+        content_css: "".clone(),
+        matches: "".clone(),
+        run_at: "".clone(),
+    }
+}
+
+/// Parse the flat manifest wire. Unknown keys are ignored so newer extensions do
+/// not fail to install over keys this build does not model yet.
+pub fn manifest_from_wire(wire: str) -> Manifest fails { std.Malformed } {
+    let m = blank_manifest()
+    let lines = wire.split("\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        if line.len() == 0 {
+            continue
+        }
+        match rrf.text.first_index_of(line, 61) {
+            .Some(eq) => {
+                let key = rrf.util.lower(std.text.trim(line[0..eq].clone()))
+                let value = std.text.trim(line[eq + 1..].clone())
+                if key == "id" {
+                    m.id = value.clone()
+                } else if key == "name" {
+                    m.name = value.clone()
+                } else if key == "version" {
+                    m.version = value.clone()
+                } else if key == "manifest_version" || key == "mv" {
+                    m.manifest_version = value.clone()
+                } else if key == "permissions" {
+                    m.permissions = rrf.util.lower(value.clone())
+                } else if key == "hosts" || key == "host_permissions" {
+                    m.hosts = value.clone()
+                } else if key == "popup" || key == "action_popup" {
+                    m.popup = value.clone()
+                } else if key == "content_js" {
+                    m.content_js = value.clone()
+                } else if key == "content_css" {
+                    m.content_css = value.clone()
+                } else if key == "matches" {
+                    m.matches = value.clone()
+                } else if key == "run_at" {
+                    m.run_at = rrf.util.lower(value.clone())
+                }
+            }
+            .None => (),
+        }
+    }
+    m
+}
+
+/// Chrome packs 32 characters of a-p; RRF also allows our own `rrf.` namespace.
+pub fn extension_id_valid(id: str) -> bool {
+    if std.text.starts_with(id, "rrf.") {
+        let slug = id[4..].clone()
+        return slug.len() > 0 && slug.len() <= 40 && rrf.text.is_host_charset(slug)
+    }
+    if id.len() != 32 {
+        return false
+    }
+    let bytes = std.bytes.of_str(id)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 97 || b > 112 {
+            return false
+        }
+    }
+    true
+}
+
+fn api_permission_allowed(name: str) -> bool {
+    name == "storage" || name == "tabs" || name == "scripting" || name == "activetab" ||
+        name == "alarms" || name == "notifications" || name == "contextmenus" ||
+        name == "webrequest" || name == "declarativenetrequest" || name == "cookies" ||
+        name == "downloads" || name == "bookmarks" || name == "history" ||
+        name == "clipboardwrite" || name == "declarativecontent" || name == "idle" ||
+        name == "search" || name == "sessions" || name == "topsites"
+}
+
+fn relative_asset(path: str) -> bool {
+    if path.len() == 0 {
+        return true
+    }
+    if std.text.starts_with(path, "/") || std.text.starts_with(path, "..") ||
+        std.text.contains(path, "../") || std.text.contains(path, "://") {
+        return false
+    }
+    true
+}
+
+fn version_shaped(version: str) -> bool {
+    if version.len() == 0 || version.len() > 20 {
+        return false
+    }
+    let parts = version.split(".")
+    if parts.len() == 0 || parts.len() > 4 {
+        return false
+    }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.len() == 0 || part.len() > 6 {
+            return false
+        }
+        let bytes = std.bytes.of_str(part)
+        for j in 0..bytes.len() {
+            let b = bytes[j]
+            if b < 48 || b > 57 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// `<all_urls>`, `*://*/*`, `https://*.example.com/*` — the three shapes that matter.
+pub fn match_pattern(pattern: str, url: str) -> bool fails { std.Malformed } {
+    let pat = std.text.trim(pattern)
+    if pat == "<all_urls>" {
+        let scheme = rrf.util.lower(rrf.urlx.scheme_only(url))
+        return scheme == "http" || scheme == "https" || scheme == "ws" ||
+            scheme == "wss" || scheme == "ftp" || scheme == "file"
+    }
+    let split = match rrf.text.last_index_of_str(pat, "://") {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let want_scheme = rrf.util.lower(pat[0..split].clone())
+    let rest = pat[split + 3..].clone()
+    let slash = rrf.text.first_index_of(rest, 47)
+    let want_host = match slash {
+        .Some(i) => rest[0..i].clone(),
+        .None => rest.clone(),
+    }
+    let want_path = match slash {
+        .Some(i) => rest[i..].clone(),
+        .None => "/".clone(),
+    }
+    let actual_scheme = rrf.util.lower(rrf.urlx.scheme_only(url))
+    if want_scheme != "*" && want_scheme != actual_scheme {
+        return false
+    }
+    if want_scheme == "*" && !(actual_scheme == "http" || actual_scheme == "https") {
+        return false
+    }
+    let host = rrf.util.lower(rrf.urlx.host_of_lossy(url))
+    let host_ok = if want_host == "*" {
+        host.len() > 0
+    } else if std.text.starts_with(want_host, "*.") {
+        let base = rrf.util.lower(want_host[2..].clone())
+        host == base || std.text.ends_with(host, ".${base}")
+    } else {
+        host == rrf.util.lower(want_host)
+    }
+    if !host_ok {
+        return false
+    }
+    let path = try { rrf.urlx.path_suffix(url)? } catch { _ => "/".clone() }
+    rrf.filter.glob(rrf.util.lower(want_path), rrf.util.lower(path))
+}
+
+fn any_pattern_match(patterns: str, url: str) -> bool fails { std.Malformed } {
+    let parts = patterns.split("|")
+    for i in 0..parts.len() {
+        let pattern = std.text.trim(parts[i])
+        if pattern.len() == 0 {
+            continue
+        }
+        if match_pattern(pattern, url)? {
+            return true
+        }
+    }
+    false
+}
+
+pub fn can_access(hosts: str, url: str) -> bool fails { std.Malformed } {
+    if hosts.len() == 0 {
+        return false
+    }
+    any_pattern_match(hosts, url)?
+}
+
+fn permission_set(permissions: str) -> Vec<str> {
+    let parts = permissions.split(",")
+    let out = Vec.with_capacity<str>(parts.len())
+    for i in 0..parts.len() {
+        let name = std.text.trim(parts[i])
+        if name.len() > 0 {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+fn has_permission(permissions: str, name: str) -> bool {
+    let set = permission_set(permissions)
+    for i in 0..set.len() {
+        if set[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Broad permissions get a louder install prompt.
+pub fn risk_of(hosts: str, permissions: str) -> str {
+    let broad = std.text.contains(hosts, "<all_urls>")
+    if broad || has_permission(permissions.clone(), "webrequest") ||
+        has_permission(permissions.clone(), "cookies") || has_permission(permissions.clone(), "history") {
+        return "high"
+    }
+    if hosts.len() > 0 || has_permission(permissions.clone(), "scripting") ||
+        has_permission(permissions.clone(), "tabs") || has_permission(permissions.clone(), "downloads") {
+        return "medium"
+    }
+    "low"
+}
+
+pub fn validate(m: Manifest) -> Validation fails { std.Malformed } {
+    if !extension_id_valid(m.id) {
+        return Validation { ok: false, error: "invalid extension id", risk: "".clone() }
+    }
+    if m.name.len() == 0 || m.name.len() > 45 {
+        return Validation { ok: false, error: "invalid name", risk: "".clone() }
+    }
+    if !version_shaped(m.version) {
+        return Validation { ok: false, error: "invalid version", risk: "".clone() }
+    }
+    if m.manifest_version != "3" {
+        return Validation { ok: false, error: "only manifest v3 extensions are supported", risk: "".clone() }
+    }
+    let perms = permission_set(m.permissions)
+    for i in 0..perms.len() {
+        if !api_permission_allowed(perms[i]) {
+            return Validation { ok: false, error: "unsupported permission: ${perms[i].clone()}", risk: "".clone() }
+        }
+    }
+    if !relative_asset(m.popup) || !relative_asset(m.content_js) || !relative_asset(m.content_css) {
+        return Validation { ok: false, error: "assets must be relative paths", risk: "".clone() }
+    }
+    if m.popup.len() > 0 && !std.text.ends_with(m.popup, ".html") {
+        return Validation { ok: false, error: "popup must be an html file", risk: "".clone() }
+    }
+    if m.matches.len() > 0 && m.content_js.len() == 0 && m.content_css.len() == 0 {
+        return Validation { ok: false, error: "content scripts are declared but no files are given", risk: "".clone() }
+    }
+    if m.matches.len() > 0 {
+        let parts = m.matches.split("|")
+        for i in 0..parts.len() {
+            let pattern = std.text.trim(parts[i])
+            if pattern.len() == 0 {
+                continue
+            }
+            if !pattern_shaped(pattern) {
+                return Validation { ok: false, error: "invalid match pattern: ${pattern}", risk: "".clone() }
+            }
+        }
+    }
+    Validation { ok: true, error: "".clone(), risk: risk_of(m.hosts.clone(), m.permissions.clone()) }
+}
+
+fn pattern_shaped(pattern: str) -> bool {
+    if pattern == "<all_urls>" {
+        return true
+    }
+    if !std.text.contains(pattern, "://") {
+        return false
+    }
+    let split = rrf.text.first_index_of(pattern, 47)
+    match split {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn validation_wire(v: Validation) -> str {
+    if v.ok {
+        return "ok\n${v.risk}"
+    }
+    "error\n${v.error}"
+}
+
+/// Injection plan for a URL: one `id\tjs\tcss\trun_at` line per matching extension.
+pub fn injections(url: str, manifests_wire: str) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(512)
+    let blocks = manifests_wire.split("---")
+    let written: i32 = 0
+    for i in 0..blocks.len() {
+        let block = std.text.trim(blocks[i])
+        if block.len() == 0 {
+            continue
+        }
+        let m = manifest_from_wire(block)?
+        if m.matches.len() == 0 {
+            continue
+        }
+        if !match_pattern_any(m.matches.clone(), url)? {
+            continue
+        }
+        if m.content_js.len() == 0 && m.content_css.len() == 0 {
+            continue
+        }
+        if written > 0 {
+            std.text.push(mut out, "\n")
+        }
+        let run_at = if m.run_at.len() == 0 { "document_idle".clone() } else { m.run_at.clone() }
+        std.text.push(mut out, "${m.id}\t${m.content_js}\t${m.content_css}\t${run_at}")
+        written = written + 1
+    }
+    out
+}
+
+fn match_pattern_any(patterns: str, url: str) -> bool fails { std.Malformed } {
+    any_pattern_match(patterns, url)?
+}
+
+/// Everything the Extensions panel shows for one manifest.
+pub fn summary(m: Manifest) -> str fails { std.Malformed } {
+    let v = validate(m)?
+    if !v.ok {
+        return "error\t${m.id}\t${m.name}\t${m.version}\t${v.error}"
+    }
+    let broad = if can_access(m.hosts.clone(), "https://example.com/")? { "broad" } else { "scoped" }
+    "ok\t${m.id}\t${m.name}\t${m.version}\t${v.risk}\t${broad}\t${m.popup}"
+}
