@@ -136,7 +136,19 @@ fun Badge(text: String, color: Color) {
 @Composable
 fun MenuPanel(state: BrowserState, onClose: () -> Unit) {
     Sheet("Menu", onClose) {
-        RowItem("Tabs", "${state.tabs.size} open · single tap to switch") { state.panel = BrowserState.Panel.TABS }
+        val tab = state.active
+        if (tab != null && tab.reader) {
+            RowItem("Exit reader", "back to ${RrfCore.display(tab.readerFrom)}") {
+                state.toggleReader()
+                onClose()
+            }
+        } else {
+            RowItem("Reader mode", "the article, without the page around it") {
+                state.toggleReader()
+                onClose()
+            }
+        }
+        RowItem("Tabs", "${state.tabs.size} open, single tap to switch") { state.panel = BrowserState.Panel.TABS }
         RowItem("Bookmarks", "saved pages and HTML export") { state.panel = BrowserState.Panel.BOOKMARKS }
         RowItem("History", "ranked by Blood") { state.panel = BrowserState.Panel.HISTORY }
         RowItem("Extensions", "content scripts, popups, permissions") { state.panel = BrowserState.Panel.EXTENSIONS }
@@ -507,6 +519,11 @@ fun SettingsPanel(state: BrowserState, onClose: () -> Unit) {
                 ToggleRow("Ask before downloads", "", state.storage.isOn("downloads_ask")) {
                     state.setSetting("downloads_ask", if (it) "on" else "off")
                 }
+                ToggleRow(
+                    "Reader mode for long articles",
+                    "400 words or more open as a reader page; type :reader to force it",
+                    state.storage.isOn("reader_mode"),
+                ) { state.setSetting("reader_mode", if (it) "on" else "off") }
             }
             val allowlist = state.storage.allowlist()
             if (allowlist.isNotEmpty()) {

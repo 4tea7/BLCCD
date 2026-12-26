@@ -1,0 +1,859 @@
+namespace rrf.reader
+
+// Reader mode.
+//
+// A readability pass for a page the host already fetched: tokenise the HTML, drop the
+// chrome, choose the node that actually holds the prose, and emit the article as
+// blocks the host can style.
+//
+// The scoring follows the shape the Blood Browser engine's extraction uses — aggregate
+// subtree statistics on the way back up, weigh prose against link text, boost semantic
+// containers, and keep the whole document when the winner is really a teaser:
+//
+//   score = (prose + 50 * paragraphs) * prose / (len + 8 * nodes)
+//
+// Nothing here fetches, executes or styles: the input is an HTML string, the output is
+// semantic blocks.
+
+const MAX_NODES: u64 = 6000
+const PARAGRAPH_MIN: i32 = 40
+const TEASER_PROSE: i32 = 120
+
+/// One readable block of the article.
+pub struct Block {
+    pub kind: str
+    pub text: str
+}
+
+/// The article, plus the numbers a reader screen wants.
+pub struct Article {
+    pub title: str
+    pub blocks: Vec<Block>
+    pub words: i32
+    pub minutes: i32
+    pub nodes: i32
+    pub kept: i32
+}
+
+/// A parse node: one element or one run of text. Index 0 is the document itself and
+/// carries the page title in `text`.
+struct Node {
+    /// Lowercased tag name; empty for text nodes.
+    name: str
+    text: str
+    parent: i64
+    /// One past this node's last descendant.
+    end: i64
+    /// Subtree text length, excluding link text.
+    len: i32
+    anchors: i32
+    nodes: i32
+    paras: i32
+    /// Boilerplate: never scored, never emitted.
+    prune: bool
+    /// Looks like a content container by class or id.
+    hint: bool
+}
+
+fn at(index: i64) -> u64 {
+    if index < 0 {
+        0u64
+    } else {
+        index.to_f64().to_u64()
+    }
+}
+
+fn node(name: str, text: str, parent: i64) -> Node {
+    Node {
+        name: name.clone(),
+        text: text.clone(),
+        parent: parent,
+        end: parent + 1,
+        len: 0,
+        anchors: 0,
+        nodes: 1,
+        paras: 0,
+        prune: false,
+        hint: false,
+    }
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || (b >= 48 && b <= 57)
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn is_void_tag(name: str) -> bool {
+    name == "br" || name == "img" || name == "hr" || name == "input" || name == "meta" ||
+        name == "link" || name == "source" || name == "track" || name == "wbr" ||
+        name == "area" || name == "base" || name == "col" || name == "embed" || name == "param"
+}
+
+/// Elements whose contents are never prose for a reader (and are skipped whole).
+fn is_raw_tag(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript" || name == "template" ||
+        name == "svg" || name == "canvas" || name == "iframe" || name == "select" ||
+        name == "object" || name == "audio" || name == "video" || name == "map" ||
+        name == "math"
+}
+
+/// Elements that are chrome wherever they appear.
+fn is_noise_tag(name: str) -> bool {
+    name == "nav" || name == "aside" || name == "footer" || name == "form" ||
+        name == "button" || name == "dialog" || name == "menu"
+}
+
+fn is_block_tag(name: str) -> bool {
+    name == "p" || name == "div" || name == "section" || name == "article" ||
+        name == "main" || name == "body" || name == "td" || name == "li" ||
+        name == "blockquote" || name == "pre" || name == "figcaption" ||
+        name == "header" || name == "html"
+}
+
+/// Elements a reader emits as one block. Anything else is descended into, so a
+/// wrapper never swallows the paragraphs inside it.
+fn emits_text(name: str) -> bool {
+    name == "p" || name == "li" || name == "td" || name == "pre" ||
+        name == "blockquote" || name == "figcaption" || is_heading(name)
+}
+
+/// Containers that can be the article root. A bare `<p>` holds prose but not an
+/// article, and picking one would throw its siblings away.
+fn is_root_candidate(name: str) -> bool {
+    name == "div" || name == "section" || name == "article" || name == "main" ||
+        name == "body" || name == "html" || name == "header"
+}
+
+fn is_heading(name: str) -> bool {
+    name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+/// Words that mark a container as chrome rather than content.
+fn noise_word(w: str) -> bool {
+    w == "sidebar" || w == "cookie" || w == "cookies" || w == "breadcrumb" ||
+        w == "newsletter" || w == "share" || w == "sharing" || w == "advert" ||
+        w == "adverts" || w == "ads" || w == "ad" || w == "adslot" || w == "adsbygoogle" ||
+        w == "comments" || w == "comment" || w == "menu" || w == "nav" ||
+        w == "navbar" || w == "hdr" || w == "ftr" || w == "toc" ||
+        w == "navigation" || w == "pagination" || w == "pager" || w == "paywall" ||
+        w == "related" || w == "sponsored" || w == "promo" || w == "promoted" ||
+        w == "modal" || w == "popup" || w == "subscribe" || w == "subscription" ||
+        w == "toolbar" || w == "signup" || w == "social" || w == "banner" ||
+        w == "masthead" || w == "skip" || w == "outbrain" || w == "taboola" ||
+        w == "recirc" || w == "login" || w == "consent" || w == "gdpr"
+}
+
+fn hint_word(w: str) -> bool {
+    w == "article" || w == "content" || w == "post" || w == "story" ||
+        w == "entry" || w == "main" || w == "body" || w == "prose" ||
+        w == "markdown" || w == "readable" || w == "text"
+}
+
+/// Split `a-b_c` into its words and answer whether any of them matches `test`.
+fn words_hit(text: str, noise: bool) -> bool fails { std.Malformed } {
+    if text.len() == 0 {
+        return false
+    }
+    let lowered = rrf.util.lower(text)
+    let dashes = lowered.split("-")
+    for i in 0..dashes.len() {
+        let chunk = dashes.get(i) ?? ""
+        let words = chunk.split("_")
+        for j in 0..words.len() {
+            let w = words.get(j) ?? ""
+            let hit = if noise { noise_word(w.clone()) } else { hint_word(w.clone()) }
+            if hit {
+                return true
+            }
+        }
+        let whole = if noise { noise_word(chunk.clone()) } else { hint_word(chunk.clone()) }
+        if whole {
+            return true
+        }
+    }
+    false
+}
+
+// --- entities ---------------------------------------------------------------
+
+fn named_entity(name: str) -> str {
+    if name == "amp" || name == "38" {
+        return "&".clone()
+    }
+    if name == "lt" || name == "60" {
+        return "<".clone()
+    }
+    if name == "gt" || name == "62" {
+        return ">".clone()
+    }
+    if name == "quot" || name == "34" {
+        return "\"".clone()
+    }
+    if name == "apos" || name == "39" || name == "8217" || name == "rsquo" || name == "lsquo" ||
+        name == "8216" {
+        return "'".clone()
+    }
+    if name == "nbsp" || name == "160" || name == "8203" {
+        return " ".clone()
+    }
+    if name == "mdash" || name == "8212" {
+        return "—".clone()
+    }
+    if name == "ndash" || name == "8211" {
+        return "–".clone()
+    }
+    if name == "hellip" || name == "8230" {
+        return "…".clone()
+    }
+    if name == "ldquo" || name == "8220" || name == "rdquo" || name == "8221" {
+        return "\"".clone()
+    }
+    if name == "laquo" || name == "171" {
+        return "«".clone()
+    }
+    if name == "raquo" || name == "187" {
+        return "»".clone()
+    }
+    if name == "middot" || name == "183" {
+        return "·".clone()
+    }
+    if name == "copy" || name == "169" {
+        return "©".clone()
+    }
+    if name == "deg" || name == "176" {
+        return "°".clone()
+    }
+    ""
+}
+
+/// Decode the entities an article actually contains. Anything unknown is left
+/// verbatim rather than silently dropped.
+pub fn decode_entities(s: str) -> str fails { std.Malformed } {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let src = std.bytes.of_str(s)
+    let out = std.text.with_capacity(src.len())
+    let i = 0
+    while i < src.len() {
+        if (src.get(i) ?? 0) != 38 {
+            std.text.push(mut out, s[i..i + 1].clone())
+            i = i + 1
+            continue
+        }
+        let j = i + 1
+        while j < src.len() && j <= i + 12 {
+            let c = src.get(j) ?? 0
+            if c == 59 || !(is_alnum(c) || c == 35) {
+                break
+            }
+            j = j + 1
+        }
+        if j >= src.len() || (src.get(j) ?? 0) != 59 || j == i + 1 {
+            std.text.push(mut out, "&")
+            i = i + 1
+            continue
+        }
+        let raw = s[i + 1..j].clone()
+        let name = if raw.starts_with("#") { raw[1..].clone() } else { raw.clone() }
+        let mapped = named_entity(rrf.util.lower(name))
+        if mapped.len() == 0 {
+            std.text.push(mut out, s[i..j + 1].clone())
+        } else {
+            std.text.push(mut out, mapped)
+        }
+        i = j + 1
+    }
+    out
+}
+
+// --- tokenising -------------------------------------------------------------
+
+fn push_node(mut nodes: Vec<Node>, move value: Node) -> i64 {
+    let index = nodes.len().to_f64().to_i64()
+    nodes.push(value)
+    index
+}
+
+/// True when `parent` sits inside a `<pre>`, where line breaks are content.
+fn in_pre(nodes: Vec<Node>, parent: i64) -> bool {
+    let cursor = parent
+    let i: i32 = 0
+    while cursor >= 0 && i < 16 {
+        let holder = nodes.get(at(cursor)) ?? node("".clone(), "".clone(), 0)
+        if holder.name == "pre" {
+            return true
+        }
+        cursor = holder.parent
+        i = i + 1
+    }
+    false
+}
+
+fn push_text(mut nodes: Vec<Node>, parent: i64, raw: str) fails { std.Malformed } {
+    let decoded = rrf.reader.decode_entities(raw)?
+    let clean = if in_pre(nodes, parent) {
+        std.text.trim_view(decoded).to_owned()
+    } else {
+        rrf.text.collapse_spaces(decoded)?
+    }
+    if clean.len() == 0 {
+        return
+    }
+    let index = push_node(mut nodes, node("".clone(), clean.clone(), parent))
+    nodes[at(index)].len = clean.len().to_f64().to_i32()
+    nodes[at(index)].end = index + 1
+}
+
+/// Parse into a flat pre-order vector: parents before children, so reverse iteration
+/// is post-order and subtree statistics accumulate in one pass.
+fn parse(html: str) -> Vec<Node> fails { std.Malformed } {
+    let nodes = Vec.with_capacity<Node>(256)
+    let root = push_node(mut nodes, node("root".clone(), "".clone(), -1))
+    nodes[at(root)].end = 1
+    let stack = Vec.with_capacity<i64>(32)
+    stack.push(root)
+
+    let src = std.bytes.of_str(html)
+    let n = src.len()
+    let i = 0
+    while i < n && nodes.len() < MAX_NODES {
+        let parent = stack.get(stack.len() - 1) ?? 0
+        if (src.get(i) ?? 0) != 60 {
+            let start = i
+            while i < n && (src.get(i) ?? 0) != 60 {
+                i = i + 1
+            }
+            push_text(mut nodes, parent, html[start..i].clone())?
+            continue
+        }
+        let lead = src.get(i + 1) ?? 0
+        if lead == 33 {
+            // `<!-- comment -->` or `<!doctype html>`
+            let j = i + 2
+            while j < n {
+                if (src.get(j) ?? 0) == 45 && (src.get(j + 1) ?? 0) == 45 && (src.get(j + 2) ?? 0) == 62 {
+                    j = j + 3
+                    break
+                }
+                if (src.get(j) ?? 0) == 62 {
+                    j = j + 1
+                    break
+                }
+                j = j + 1
+            }
+            i = j
+            continue
+        }
+        if lead == 47 {
+            let j = i + 2
+            let start = j
+            while j < n && is_alnum(src.get(j) ?? 0) {
+                j = j + 1
+            }
+            let name = rrf.util.lower(html[start..j].clone())
+            let mark = j
+            while mark < n && (src.get(mark) ?? 0) != 62 {
+                mark = mark + 1
+            }
+            let found = -1
+            let depth = stack.len().to_f64().to_i64()
+            let walk = depth
+            while walk > 1 {
+                let candidate = stack.get(at(walk - 1)) ?? 0
+                let open = nodes.get(at(candidate)) ?? node("".clone(), "".clone(), 0)
+                if name.len() == 0 || open.name == name {
+                    found = walk - 1
+                    break
+                }
+                walk = walk - 1
+            }
+            if found < 0 {
+                found = depth - 1
+            }
+            while stack.len() > at(found) {
+                let open_index = stack.get(stack.len() - 1) ?? 0
+                // `end` is a node index, not a byte offset: the next node after this
+                // subtree is whatever has been pushed by the time the tag closes.
+                nodes[at(open_index)].end = nodes.len().to_f64().to_i64()
+                let dropped = try { stack.pop()? } catch { _ => 0 }
+                dropped
+            }
+            i = mark + 1
+            continue
+        }
+        if !is_alpha(lead) {
+            push_text(mut nodes, parent, "<".clone())?
+            i = i + 1
+            continue
+        }
+        // opening tag
+        let j = i + 1
+        let start = j
+        while j < n && (is_alnum(src.get(j) ?? 0) || (src.get(j) ?? 0) == 45) {
+            j = j + 1
+        }
+        let name = rrf.util.lower(html[start..j].clone())
+        let class_attr = "".clone()
+        let id_attr = "".clone()
+        let role_attr = "".clone()
+        let hidden = false
+        let self_closing = false
+        while j < n {
+            let c = src.get(j) ?? 0
+            if c == 62 {
+                j = j + 1
+                break
+            }
+            if c == 47 {
+                self_closing = true
+                j = j + 1
+                continue
+            }
+            if is_space_byte(c) {
+                j = j + 1
+                continue
+            }
+            let key_start = j
+            while j < n {
+                let k = src.get(j) ?? 0
+                if k == 61 || is_space_byte(k) || k == 62 || k == 47 {
+                    break
+                }
+                j = j + 1
+            }
+            let key = rrf.util.lower(html[key_start..j].clone())
+            let value = "".clone()
+            if j < n && (src.get(j) ?? 0) == 61 {
+                j = j + 1
+                let quote = src.get(j) ?? 0
+                if quote == 34 || quote == 39 {
+                    j = j + 1
+                    let value_start = j
+                    while j < n && (src.get(j) ?? 0) != quote {
+                        j = j + 1
+                    }
+                    value = html[value_start..j].clone()
+                    if j < n {
+                        j = j + 1
+                    }
+                } else {
+                    let value_start = j
+                    while j < n {
+                        let k = src.get(j) ?? 0
+                        if is_space_byte(k) || k == 62 {
+                            break
+                        }
+                        j = j + 1
+                    }
+                    value = html[value_start..j].clone()
+                }
+            }
+            if key == "class" {
+                class_attr = value
+            } else if key == "id" {
+                id_attr = value
+            } else if key == "role" {
+                role_attr = value
+            } else if key == "hidden" || (key == "aria-hidden" && rrf.util.lower(value) == "true") {
+                hidden = true
+            }
+        }
+
+        if is_raw_tag(name) || name == "title" {
+            let k = j
+            while k < n {
+                if (src.get(k) ?? 0) == 60 && (src.get(k + 1) ?? 0) == 47 {
+                    let name_start = k + 2
+                    let name_end = name_start
+                    while name_end < n && is_alnum(src.get(name_end) ?? 0) {
+                        name_end = name_end + 1
+                    }
+                    if rrf.util.lower(html[name_start..name_end].clone()) == name {
+                        if name == "title" {
+                            let body = html[j..k].clone()
+                            let decoded = rrf.reader.decode_entities(body)?
+                            nodes[at(root)].text = rrf.text.collapse_spaces(decoded)?
+                        }
+                        let end = name_end
+                        while end < n && (src.get(end) ?? 0) != 62 {
+                            end = end + 1
+                        }
+                        k = end + 1
+                        break
+                    }
+                }
+                k = k + 1
+            }
+            i = k
+            continue
+        }
+
+        let index = push_node(mut nodes, node(name.clone(), "".clone(), parent))
+        let chrome = hidden || is_noise_tag(name) || words_hit(class_attr, true)? ||
+            words_hit(id_attr, true)? || role_attr == "navigation" ||
+            role_attr == "complementary" || role_attr == "contentinfo" ||
+            role_attr == "banner" || role_attr == "search"
+        nodes[at(index)].prune = chrome
+        nodes[at(index)].hint = words_hit(class_attr, false)? || words_hit(id_attr, false)?
+        if is_void_tag(name) || self_closing {
+            nodes[at(index)].end = index + 1
+        } else {
+            stack.push(index)
+        }
+        i = j
+    }
+    while stack.len() > 1 {
+        let index = stack.get(stack.len() - 1) ?? 0
+        nodes[at(index)].end = nodes.len().to_f64().to_i64()
+        let dropped = try { stack.pop()? } catch { _ => 0 }
+        dropped
+    }
+    nodes[at(root)].end = nodes.len().to_f64().to_i64()
+    nodes
+}
+
+// --- scoring ----------------------------------------------------------------
+
+/// Fold subtree text into parents, one reverse pass, children before parents.
+fn measure(mut nodes: Vec<Node>) {
+    let i = nodes.len().to_f64().to_i64()
+    while i > 1 {
+        i = i - 1
+        let current = nodes.get(at(i)) ?? node("".clone(), "".clone(), 0)
+        if current.prune {
+            nodes[at(i)].len = 0
+            nodes[at(i)].anchors = 0
+            nodes[at(i)].nodes = 0
+            continue
+        }
+        if current.name == "a" {
+            nodes[at(i)].anchors = nodes[at(i)].len
+        }
+        let parent = current.parent
+        if parent < 0 {
+            continue
+        }
+        let len = nodes[at(i)].len
+        let anchors = nodes[at(i)].anchors
+        let count = nodes[at(i)].nodes
+        nodes[at(parent)].len = nodes[at(parent)].len + len
+        nodes[at(parent)].anchors = nodes[at(parent)].anchors + anchors
+        nodes[at(parent)].nodes = nodes[at(parent)].nodes + count
+        nodes[at(parent)].paras = nodes[at(parent)].paras + nodes[at(i)].paras
+        if current.name == "p" && len >= PARAGRAPH_MIN {
+            nodes[at(parent)].paras = nodes[at(parent)].paras + 1
+        }
+    }
+}
+
+fn score_of(len: i32, anchors: i32, count: i32, paras: i32, semantic: bool, hint: bool) -> f64 {
+    let prose = len - anchors
+    if prose <= 0 {
+        return 0.0
+    }
+    let weight = prose.to_f64() / (len + 8 * count + 8).to_f64()
+    let base = (prose.to_f64() + 50.0 * paras.to_f64()) * weight
+    if semantic {
+        base * 2.2
+    } else if hint {
+        base * 1.5
+    } else {
+        base
+    }
+}
+
+/// The node that holds the article. A semantic container wins unless it is a teaser
+/// around the real thing, in which case the whole document is the honest answer.
+fn choose(nodes: Vec<Node>) -> i64 {
+    let best = 0
+    let high = 0.0
+    let coverage = 0
+    let i = 1
+    while i < nodes.len().to_f64().to_i64() {
+        let current = nodes.get(at(i)) ?? node("".clone(), "".clone(), 0)
+        if !current.prune && is_root_candidate(current.name.clone()) {
+            let len = current.len
+            let anchors = current.anchors
+            let prose = len - anchors
+            let semantic = current.name == "main" || current.name == "article"
+            let hint = current.hint
+            if prose > 0 && !(anchors > prose * (if semantic { 3 } else { 1 })) &&
+                (semantic || prose >= (if hint { 60 } else { 200 })) {
+                let score = score_of(len, anchors, current.nodes, current.paras, semantic, hint)
+                if score > high {
+                    high = score
+                    best = i
+                    coverage = prose
+                }
+            }
+        }
+        i = i + 1
+    }
+    let root = nodes.get(0) ?? node("".clone(), "".clone(), 0)
+    let total = root.len - root.anchors
+    if coverage < TEASER_PROSE && coverage * 4 < total {
+        0
+    } else {
+        best
+    }
+}
+
+// --- emitting ---------------------------------------------------------------
+
+fn kind_for(name: str) -> str {
+    if is_heading(name.clone()) {
+        return name.clone()
+    }
+    if name == "li" {
+        return "li".clone()
+    }
+    if name == "blockquote" {
+        return "quote".clone()
+    }
+    if name == "pre" {
+        return "pre".clone()
+    }
+    if name == "figcaption" {
+        return "caption".clone()
+    }
+    "p".clone()
+}
+
+fn subtree_text(nodes: Vec<Node>, root: i64, keep_breaks: bool) -> str fails { std.Malformed } {
+    let holder = nodes.get(at(root)) ?? node("".clone(), "".clone(), 0)
+    let stop = holder.end
+    let out = std.text.with_capacity(256)
+    let i = root + 1
+    while i < stop {
+        let current = nodes.get(at(i)) ?? node("".clone(), "".clone(), 0)
+        if current.prune || is_raw_tag(current.name.clone()) || is_noise_tag(current.name.clone()) {
+            i = current.end
+            continue
+        }
+        if current.name.len() == 0 && current.text.len() > 0 {
+            if out.len() > 0 {
+                std.text.push(mut out, if keep_breaks { "\n" } else { " " })
+            }
+            std.text.push(mut out, current.text.clone())
+        }
+        i = i + 1
+    }
+    if keep_breaks {
+        return std.text.trim_view(out).to_owned()
+    }
+    return rrf.text.collapse_spaces(std.text.trim_view(out).to_owned())?
+}
+
+/// Flush accumulated bare text (a container with no `<p>` of its own) as a paragraph.
+fn flush(mut blocks: Vec<Block>, pending: str) -> str {
+    if pending.len() > 0 {
+        blocks.push(Block { kind: "p".clone(), text: pending.clone() })
+    }
+    "".clone()
+}
+
+fn collect(nodes: Vec<Node>, root: i64) -> Vec<Block> fails { std.Malformed } {
+    let blocks = Vec.with_capacity<Block>(32)
+    let holder = nodes.get(at(root)) ?? node("".clone(), "".clone(), 0)
+    let stop = holder.end
+    let pending = "".clone()
+    let i = root + 1
+    while i < stop {
+        let current = nodes.get(at(i)) ?? node("".clone(), "".clone(), 0)
+        let name = current.name.clone()
+        if current.prune || is_raw_tag(name.clone()) || is_noise_tag(name.clone()) {
+            pending = flush(mut blocks, pending)
+            i = current.end
+            continue
+        }
+        if name.len() == 0 {
+            if current.text.len() > 0 {
+                if pending.len() > 0 {
+                    std.text.push(mut pending, " ")
+                }
+                std.text.push(mut pending, current.text.clone())
+            }
+            i = i + 1
+            continue
+        }
+        if emits_text(name.clone()) {
+            pending = flush(mut blocks, pending)
+            let text = subtree_text(nodes, i, name == "pre")?
+            if text.len() > 0 && !(name == "li" && text.len() < 3) {
+                blocks.push(Block { kind: kind_for(name.clone()), text: text })
+            }
+            i = current.end
+            continue
+        }
+        i = i + 1
+    }
+    pending = flush(mut blocks, pending)
+    pending
+    blocks
+}
+
+fn first_heading(blocks: Vec<Block>) -> str {
+    let i = 0
+    while i < blocks.len() {
+        let block = blocks.get(i) ?? Block { kind: "".clone(), text: "".clone() }
+        if is_heading(block.kind.clone()) {
+            return block.text
+        }
+        i = i + 1
+    }
+    "".clone()
+}
+
+fn count_words(blocks: Vec<Block>) -> i32 {
+    let words = 0
+    for i in 0..blocks.len() {
+        let block = blocks.get(i) ?? Block { kind: "".clone(), text: "".clone() }
+        let parts = block.text.split_whitespace()
+        words = words + parts.len().to_f64().to_i32()
+    }
+    words
+}
+
+// --- public -----------------------------------------------------------------
+
+/// Read an HTML document into blocks.
+pub fn extract(html: str) -> Article fails { std.Malformed } {
+    let nodes = parse(html)?
+    measure(mut nodes)
+    let root = choose(nodes)
+    let blocks = collect(nodes, root)?
+    let words = count_words(blocks)
+    let minutes = if words == 0 { 0 } else { (words + 219) / 220 }
+    let page_root = nodes.get(0) ?? node("".clone(), "".clone(), 0)
+    let page_title = page_root.text.clone()
+    let title = if page_title.len() > 0 { page_title.clone() } else { first_heading(blocks) }
+    let kept: i32 = 0
+    let i = 0
+    while i < nodes.len() {
+        let current = nodes.get(i) ?? node("".clone(), "".clone(), 0)
+        if !current.prune && current.name.len() > 0 {
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    Article {
+        title: title,
+        blocks: blocks,
+        words: words,
+        minutes: minutes,
+        nodes: nodes.len().to_f64().to_i32(),
+        kept: kept,
+    }
+}
+
+fn escape_line(text: str) -> str fails { std.Malformed } {
+    let src = std.bytes.of_str(text)
+    let out = std.text.with_capacity(src.len() + 8)
+    for i in 0..src.len() {
+        let b = src.get(i) ?? 0
+        if b == 10 {
+            std.text.push(mut out, "\\n")
+        } else if b == 9 || b == 13 {
+            std.text.push(mut out, " ")
+        } else {
+            std.text.push(mut out, text[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+/// `rrf.reader.v1`, then the counts, then `kind \t text` per block with newlines
+/// escaped as `\n`.
+pub fn wire(article: Article) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(512)
+    std.text.push(mut out, "rrf.reader.v1\n")
+    std.text.push(mut out, "title\t${escape_line(article.title)?}\n")
+    std.text.push(mut out, "words\t${article.words}\n")
+    std.text.push(mut out, "minutes\t${article.minutes}\n")
+    std.text.push(mut out, "nodes\t${article.nodes}\n")
+    std.text.push(mut out, "blocks\t${article.blocks.len()}\n")
+    for i in 0..article.blocks.len() {
+        let block = article.blocks.get(i) ?? Block { kind: "".clone(), text: "".clone() }
+        std.text.push(mut out, "${block.kind}\t${escape_line(block.text)?}\n")
+    }
+    out
+}
+
+pub fn escape_html(s: str) -> str fails { std.Malformed } {
+    let src = std.bytes.of_str(s)
+    let out = std.text.with_capacity(src.len() + 8)
+    for i in 0..src.len() {
+        let b = src.get(i) ?? 0
+        if b == 38 {
+            std.text.push(mut out, "&amp;")
+        } else if b == 60 {
+            std.text.push(mut out, "&lt;")
+        } else if b == 62 {
+            std.text.push(mut out, "&gt;")
+        } else if b == 34 {
+            std.text.push(mut out, "&quot;")
+        } else {
+            std.text.push(mut out, s[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+/// The article as semantic HTML: no styles, no scripts — the host owns the look.
+pub fn html(article: Article) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(1024)
+    std.text.push(mut out, "<article class=\"rrf-reader\">\n")
+    let title = article.title.clone()
+    if title.len() > 0 {
+        std.text.push(mut out, "<h1>${escape_html(title)?}</h1>\n")
+    }
+    std.text.push(
+        mut out,
+        "<p class=\"rrf-meta\">${article.words} words, ${article.minutes} min read</p>\n",
+    )
+    for i in 0..article.blocks.len() {
+        let block = article.blocks.get(i) ?? Block { kind: "".clone(), text: "".clone() }
+        let body = escape_html(block.text)?
+        let kind = block.kind.clone()
+        if is_heading(kind.clone()) {
+            std.text.push(mut out, "<${kind}>${body}</${kind}>\n")
+        } else if kind == "li" {
+            std.text.push(mut out, "<ul><li>${body}</li></ul>\n")
+        } else if kind == "quote" {
+            std.text.push(mut out, "<blockquote><p>${body}</p></blockquote>\n")
+        } else if kind == "pre" {
+            std.text.push(mut out, "<pre>${body}</pre>\n")
+        } else if kind == "caption" {
+            std.text.push(mut out, "<figcaption>${body}</figcaption>\n")
+        } else {
+            std.text.push(mut out, "<p>${body}</p>\n")
+        }
+    }
+    std.text.push(mut out, "</article>\n")
+    out
+}
+
+/// Diagnostics: the parse tree with the numbers the scorer uses. The host shows this
+/// in the About panel when a reader view comes out empty.
+pub fn debug_tree(html: str) -> str fails { std.Malformed } {
+    let nodes = parse(html)?
+    measure(mut nodes)
+    let out = std.text.with_capacity(512)
+    std.text.push(mut out, "nodes=${nodes.len()} chosen=${choose(nodes)}\n")
+    for i in 0..nodes.len() {
+        let current = nodes.get(i) ?? node("".clone(), "".clone(), 0)
+        std.text.push(
+            mut out,
+            "${i}\t${current.name}\tparent=${current.parent}\tend=${current.end}\tlen=${current.len}\tanchors=${current.anchors}\tparas=${current.paras}\tprune=${current.prune}\thint=${current.hint}\n",
+        )
+    }
+    out
+}

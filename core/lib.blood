@@ -54,6 +54,9 @@ const verb_tabs_after_close: i32 = 32
 const verb_tabs_group: i32 = 33
 const verb_session_encode: i32 = 34
 const verb_session_decode: i32 = 35
+const verb_reader_html: i32 = 36
+const verb_reader_blocks: i32 = 37
+const verb_reader_debug: i32 = 38
 
 // --- raw JNI helpers --------------------------------------------------------
 
@@ -279,6 +282,15 @@ fn dispatch_impl(verb: i32, input: str) -> str fails { std.Malformed, std.NotFou
     }
     if verb == verb_session_decode {
         return rrf.tabs.session_decode(input)?
+    }
+    if verb == verb_reader_html {
+        return rrf.reader.html(rrf.reader.extract(input)?)?
+    }
+    if verb == verb_reader_blocks {
+        return rrf.reader.wire(rrf.reader.extract(input)?)?
+    }
+    if verb == verb_reader_debug {
+        return rrf.reader.debug_tree(input)?
     }
     ""
 }

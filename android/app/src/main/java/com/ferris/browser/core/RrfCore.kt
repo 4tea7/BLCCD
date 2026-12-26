@@ -77,6 +77,9 @@ object RrfCore {
     private const val V_TABS_GROUP = 33
     private const val V_SESSION_ENCODE = 34
     private const val V_SESSION_DECODE = 35
+    private const val V_READER_HTML = 36
+    private const val V_READER_BLOCKS = 37
+    private const val V_READER_DEBUG = 38
 
     /** Raw call: null when the core is unavailable or refused the request. */
     private fun raw(verb: Int, input: String): String? {
@@ -351,6 +354,65 @@ object RrfCore {
 
     fun sessionDecode(text: String): String = raw(V_SESSION_DECODE, text) ?: ""
 
+    // --- reader mode --------------------------------------------------------
+    /// One readable block: `kind` is a heading tag, `p`, `li`, `quote`, `pre` or
+    /// `caption`; `text` is plain text.
+    data class ReaderBlock(val kind: String, val text: String)
+
+    data class ReaderArticle(
+        val title: String,
+        val blocks: List<ReaderBlock>,
+        val words: Int,
+        val minutes: Int,
+        val nodes: Int,
+    ) {
+        val readable: Boolean get() = blocks.isNotEmpty() && words > 0
+    }
+
+    /** Semantic HTML for a page's article: no styles, no scripts. */
+    fun readerHtml(html: String): String = raw(V_READER_HTML, html) ?: Fallback.readerHtml(html)
+
+    /** The same article as blocks, so the host can render it its own way. */
+    fun readerBlocks(html: String): ReaderArticle {
+        val wire = raw(V_READER_BLOCKS, html) ?: return Fallback.readerArticle(html)
+        return parseReaderWire(wire)
+    }
+
+    /** The parse tree with the scorer's numbers: a diagnostic, not a feature. */
+    fun readerDebug(html: String): String = raw(V_READER_DEBUG, html) ?: ""
+
+    fun parseReaderWire(wire: String): ReaderArticle {
+        var title = ""
+        var words = 0
+        var minutes = 0
+        var nodes = 0
+        val blocks = mutableListOf<ReaderBlock>()
+        var headerDone = false
+        for (line in wire.split("\n")) {
+            if (!headerDone) {
+                when {
+                    line.startsWith("title\t") -> title = unescapeBlocks(line.substringAfter('\t'))
+                    line.startsWith("words\t") -> words = line.substringAfter('\t').toIntOrNull() ?: 0
+                    line.startsWith("minutes\t") -> minutes = line.substringAfter('\t').toIntOrNull() ?: 0
+                    line.startsWith("nodes\t") -> nodes = line.substringAfter('\t').toIntOrNull() ?: 0
+                    line.startsWith("blocks\t") -> headerDone = true
+                }
+                continue
+            }
+            val tab = line.indexOf('\t')
+            if (tab < 0) continue
+            val kind = line.substring(0, tab)
+            val text = unescapeBlocks(line.substring(tab + 1))
+            if (kind.isNotBlank() && text.isNotBlank()) blocks.add(ReaderBlock(kind, text))
+        }
+        return ReaderArticle(title, blocks, words, minutes, nodes)
+    }
+
+    private fun unescapeBlocks(text: String): String {
+        if (!text.contains("\\n")) return text
+        return text.replace("\\n", "\n")
+    }
+
     /**
      * Minimal Kotlin mirrors, used only when the native library is missing. They
      * cover the paths a launch needs (address resolution, theme, settings) and
@@ -485,6 +547,68 @@ object RrfCore {
         fun setting(settings: String, key: String, fallback: String): String =
             settings.lineSequence().firstOrNull { it.startsWith("$key=") }
                 ?.substringAfter('=') ?: fallback
+
+        /** Last resort reader: strip tags, keep the text. */
+        fun readerArticle(html: String): ReaderArticle {
+            val text = readerText(html)
+            if (text.isEmpty()) return ReaderArticle("", emptyList(), 0, 0, 0)
+            val blocks = text.split("\n\n")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { ReaderBlock(if (it.startsWith("#")) "h2" else "p", it.removePrefix("#").trim()) }
+            val words = text.split(Regex("\\s+")).count { it.isNotBlank() }
+            return ReaderArticle(blocks.firstOrNull()?.text ?: "", blocks, words, (words + 219) / 220, blocks.size)
+        }
+
+        fun readerHtml(html: String): String {
+            val article = readerArticle(html)
+            if (article.blocks.isEmpty()) return ""
+            val out = StringBuilder()
+            out.append("<article class=\"rrf-reader\">\n")
+            if (article.title.isNotBlank()) out.append("<h1>").append(escape(article.title)).append("</h1>\n")
+            out.append("<p class=\"rrf-meta\">").append(article.words).append(" words</p>\n")
+            article.blocks.forEach { block ->
+                val tag = if (block.kind.startsWith("h")) block.kind else "p"
+                out.append("<").append(tag).append(">").append(escape(block.text))
+                    .append("</").append(tag).append(">\n")
+            }
+            out.append("</article>\n")
+            return out.toString()
+        }
+
+        private fun readerText(html: String): String {
+            val out = StringBuilder()
+            var i = 0
+            var skipping = false
+            while (i < html.length) {
+                val open = html.indexOf('<', i)
+                if (open < 0) {
+                    if (!skipping) out.append(html.substring(i))
+                    break
+                }
+                if (!skipping) out.append(html.substring(i, open))
+                val close = html.indexOf('>', open)
+                if (close < 0) break
+                val tag = html.substring(open + 1, close).trim().lowercase()
+                skipping = when {
+                    tag.startsWith("script") || tag.startsWith("style") || tag.startsWith("noscript") -> true
+                    tag.startsWith("/") -> false
+                    tag.startsWith("p") || tag.startsWith("br") || tag.startsWith("/p") ||
+                        tag.startsWith("h1") || tag.startsWith("h2") || tag.startsWith("h3") ||
+                        tag.startsWith("li") || tag.startsWith("div") -> {
+                        if (!skipping) out.append("\n\n")
+                        false
+                    }
+                    else -> skipping
+                }
+                i = close + 1
+            }
+            return out.toString().split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                .joinToString("\n\n")
+        }
+
+        private fun escape(text: String): String = text
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         fun groupFor(url: String): String {
             val host = urlInfo(url).host

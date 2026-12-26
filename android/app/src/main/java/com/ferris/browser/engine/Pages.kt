@@ -34,6 +34,7 @@ class PageFactory(
     private val onLinkLongPress: (BrowserTab, String) -> Unit,
     private val onNewWindow: (BrowserTab, String) -> Unit,
     private val onStateChanged: () -> Unit,
+    private val onPageReady: (BrowserTab) -> Unit = {},
 ) {
 
     private val desktopUa =
@@ -68,6 +69,7 @@ class PageFactory(
                 applyCosmetic(v, pageUrl)
                 applyContentScripts(v, pageUrl)
                 onStateChanged()
+                if (!tab.reader) onPageReady(tab)
             }
 
             override fun doUpdateVisitedHistory(v: WebView, url: String?, isReload: Boolean) {

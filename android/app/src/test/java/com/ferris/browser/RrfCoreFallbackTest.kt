@@ -101,6 +101,49 @@ class RrfCoreFallbackTest {
     }
 
     @Test
+    fun theReaderWireIsParsedLikeTheCoreWritesIt() {
+        val tabChar = 9.toChar()
+        val backslash = 92.toChar()
+        val newline = 10.toChar()
+        val escapedNewline = "x" + backslash + "ny"
+        val wire = listOf(
+            "rrf.reader.v1",
+            "title" + tabChar + "Frisbee physics & you",
+            "words" + tabChar + "89",
+            "minutes" + tabChar + "1",
+            "nodes" + tabChar + "47",
+            "blocks" + tabChar + "3",
+            "p" + tabChar + "A flying disc is a wing.",
+            "h2" + tabChar + "Why it curves",
+            "pre" + tabChar + escapedNewline,
+        ).joinToString(newline.toString())
+        val article = RrfCore.parseReaderWire(wire)
+        assertEquals("Frisbee physics & you", article.title)
+        assertEquals(89, article.words)
+        assertEquals(1, article.minutes)
+        assertEquals(3, article.blocks.size)
+        assertEquals("h2", article.blocks[1].kind)
+        // A newline inside a block is escaped on the wire and restored here.
+        assertEquals("x" + newline + "y", article.blocks[2].text)
+        assertTrue(article.readable)
+    }
+
+    @Test
+    fun theFallbackReaderStripsChrome() {
+        val html = "<html><head><title>t</title><style>b{}</style></head><body>" +
+            "<script>var x = 1;</script><nav><a href='/'>Home</a></nav>" +
+            "<p>First honest paragraph of the page.</p><p>Second one.</p></body></html>"
+        val article = fallback.readerArticle(html)
+        val text = article.blocks.joinToString(" ") { it.text }
+        assertTrue(text.contains("First honest paragraph"))
+        assertTrue(text.contains("Second one"))
+        assertFalse(text.contains("var x"))
+        assertFalse(text.contains("Home"))
+        assertTrue(article.words > 5)
+        assertTrue(fallback.readerHtml(html).contains("rrf-reader"))
+    }
+
+    @Test
     fun groupsAreRegistrableDomains() {
         assertEquals("ycombinator.com", fallback.groupFor("https://news.ycombinator.com/item"))
         assertEquals("New tab", fallback.groupFor("about:blank"))

@@ -1,0 +1,192 @@
+namespace rrf.reader.tests
+
+// Reader-mode tests. Each one is a page shape the web actually produces, and the
+// assertion is what a person would see in reader view.
+
+const PAGE: str = """
+<html><head><title>Frisbee physics &amp; you</title>
+<style>body{color:#000}</style><script>var tracking = 1;</script></head>
+<body>
+  <nav class="site-nav"><a href="/">Home</a><a href="/about">About</a><a href="/contact">Contact</a></nav>
+  <header><h1>The frisbee, explained</h1></header>
+  <div class="cookie-banner">We use cookies. Accept?</div>
+  <main class="article-body">
+    <p class="lede">A flying disc is a wing, not a plate. The lift comes from the same
+      place a wing gets it: air moving faster over the top.</p>
+    <h2>Why it curves</h2>
+    <p>Spin keeps the disc stable. Tilt it and the leading edge bites differently on
+      each side, so the flight path bends toward the low edge.</p>
+    <p>Throw it flat and hard and it will hold a line for thirty metres.</p>
+    <ul><li>Spin before power</li><li>Wrist last</li></ul>
+    <blockquote><p>You cannot steer what you cannot see.</p></blockquote>
+    <pre>angle = atan2(lift, weight)</pre>
+    <figure><img src="disc.png"><figcaption>The rim carries the spin.</figcaption></figure>
+  </main>
+  <aside class="sidebar"><h3>Popular</h3><p>Ten discs you must own</p></aside>
+  <footer><p>© 2026 Disc Weekly</p></footer>
+</body></html>
+"""
+
+fn article(html: str) -> rrf.reader.Article fails { std.Malformed } {
+    rrf.reader.extract(html)?
+}
+
+fn body_of(a: rrf.reader.Article) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(256)
+    for i in 0..a.blocks.len() {
+        let block = a.blocks.get(i) ?? rrf.reader.Block { kind: "".clone(), text: "".clone() }
+        std.text.push(mut out, block.text.clone())
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+fn kinds(a: rrf.reader.Article) -> str {
+    let out = std.text.with_capacity(64)
+    for i in 0..a.blocks.len() {
+        let block = a.blocks.get(i) ?? rrf.reader.Block { kind: "".clone(), text: "".clone() }
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, block.kind.clone())
+    }
+    out
+}
+
+test "a page's article comes out, and its chrome does not" {
+    let a = article(PAGE)?
+    let text = body_of(a)?
+    assert text.contains("A flying disc is a wing")
+    assert text.contains("Spin keeps the disc stable")
+    assert !text.contains("We use cookies")
+    assert !text.contains("Ten discs you must own")
+    assert !text.contains("Disc Weekly")
+    assert !text.contains("var tracking")
+    assert !text.contains("Home")
+}
+
+test "the title comes from the document, not the heading" {
+    let a = article(PAGE)?
+    assert a.title == "Frisbee physics & you"
+}
+
+test "blocks keep their shape" {
+    let a = article(PAGE)?
+    let k = kinds(a)
+    assert k.contains("h2")
+    assert k.contains("quote")
+    assert k.contains("pre")
+    assert k.contains("li")
+    assert k.contains("caption")
+    // The heading outside the article (in `<header>`) stays out; the article starts
+    // with its lede, and the title is carried separately.
+    assert k.starts_with("p")
+}
+
+fn many_words(count: i32) -> str fails { std.Malformed } {
+    let out = std.text.with_capacity(count.to_f64().to_u64() * 6 + 32)
+    std.text.push(mut out, "<html><body><main><p>")
+    let i: i32 = 0
+    while i < count {
+        if i > 0 {
+            std.text.push(mut out, " ")
+        }
+        std.text.push(mut out, "word")
+        i = i + 1
+    }
+    std.text.push(mut out, "</p></main></body></html>")
+    out
+}
+
+test "word count and reading time are computed, not guessed" {
+    let a = article(many_words(440)?)?
+    assert a.words == 440
+    assert a.minutes == 2
+    let b = article(many_words(10)?)?
+    assert b.words == 10
+    assert b.minutes == 1
+}
+
+test "an article with no semantic container still reads" {
+    let page = "<html><body><div class='wrapper'><div class='x'>${"<p>First paragraph of a page that never heard of HTML5 semantics, long enough to be prose.</p>"}${"<p>Second paragraph, also long enough, mentioning that density beats tag names.</p>"}${"<p>Third paragraph closes the argument with a sentence a reader might quote.</p>"}</div></div></body></html>"
+    let a = article(page)?
+    let text = body_of(a)?
+    assert text.contains("First paragraph")
+    assert text.contains("Third paragraph")
+    assert a.words > 20
+    assert a.minutes == 1
+}
+
+test "a short page stays whole instead of losing its teaser" {
+    let page = "<html><body><article><p>Only a teaser here.</p></article><div><p>But the real text lives in the sibling wrapper, and it is the bulk of the document.</p></div></body></html>"
+    let a = article(page)?
+    let text = body_of(a)?
+    assert text.contains("real text lives in the sibling wrapper")
+}
+
+test "link farms are not prose" {
+    let page = "<html><body><div class='nav'><a href='/1'>one</a><a href='/2'>two</a><a href='/3'>three</a><a href='/4'>four</a></div><div><p>A page whose body is one honest sentence and whose menu is four links.</p></div></body></html>"
+    let a = article(page)?
+    let text = body_of(a)?
+    assert text.contains("one honest sentence")
+    assert !text.contains("three")
+}
+
+test "entities in the source read as characters" {
+    let a = article("<html><body><main><p>Tom &amp; Jerry &lt;3 caf&eacute; &quot;quoted&quot; &#39;single&#39;</p></main></body></html>")?
+    let text = body_of(a)?
+    assert text.contains("Tom & Jerry <3")
+    assert text.contains("\"quoted\"")
+    assert text.contains("'single'")
+    // The numeric escape for a letter we do not map stays visible rather than eating
+    // the rest of the sentence.
+    assert text.contains("caf")
+}
+
+test "markup in text is escaped on the way out" {
+    let a = article("<html><body><main><p>Engineering &lt;script&gt;alert(1)&lt;/script&gt; is a headline.</p></main></body></html>")?
+    let out = rrf.reader.html(a)?
+    assert out.contains("&lt;script&gt;")
+    assert !out.contains("<script>")
+    assert out.contains("class=\"rrf-reader\"")
+}
+
+test "whitespace collapses and pre keeps its lines" {
+    let a = article("<html><body><main><p>one    two\n\n  three</p><pre>a\n  b</pre></main></body></html>")?
+    let text = body_of(a)?
+    assert text.contains("one two three")
+    assert kinds(a).contains("pre")
+    assert text.contains("a\n  b")
+}
+
+test "the wire format is tab-delimited and newline-safe" {
+    let a = article("<html><body><main><pre>x\ny</pre><p>plain</p></main></body></html>")?
+    let wire = rrf.reader.wire(a)?
+    assert wire.starts_with("rrf.reader.v1\n")
+    assert wire.contains("title\t")
+    assert wire.contains("words\t")
+    // A newline inside a block is escaped, so every line is one record.
+    assert wire.contains("pre\tx\\ny")
+}
+
+test "an empty document is empty, not a crash" {
+    let a = article("")?
+    assert a.blocks.len() == 0
+    assert a.words == 0
+    let out = rrf.reader.html(a)?
+    assert out.contains("rrf-reader")
+}
+
+test "unclosed tags and stray angle brackets survive" {
+    let a = article("<html><body><main><p>before < b and after<p>second para</main></body>")?
+    let text = body_of(a)?
+    assert text.contains("before")
+    assert text.contains("second para")
+}
+
+test "deep nesting does not lose the text" {
+    let page = "<html><body><main><div><div><div><div><div><p>Buried five levels deep but still the article's prose, long enough to score.</p></div></div></div></div></div></main></body></html>"
+    let a = article(page)?
+    let text = body_of(a)?
+    assert text.contains("Buried five levels deep")
+}

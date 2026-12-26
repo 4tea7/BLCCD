@@ -10,6 +10,7 @@ import com.ferris.browser.core.RrfCore
 import com.ferris.browser.engine.Downloads
 import com.ferris.browser.engine.Extensions
 import com.ferris.browser.engine.PageFactory
+import com.ferris.browser.engine.Reader
 import com.ferris.browser.engine.RequestBlocker
 import com.ferris.browser.ui.Pal
 
@@ -73,6 +74,7 @@ class BrowserState(val context: Context) {
         },
         onNewWindow = { tab, url -> newTab(url, tab.group) },
         onStateChanged = {},
+        onPageReady = { tab -> maybeAutoReader(tab) },
     )
 
     val active: BrowserTab? get() = tabs.firstOrNull { it.id == activeId } ?: tabs.firstOrNull()
@@ -156,6 +158,7 @@ class BrowserState(val context: Context) {
     // --- navigation ---------------------------------------------------------
     fun load(url: String, tab: BrowserTab? = active) {
         val target = tab ?: return
+        target.reader = false
         val normal = RrfCore.normalise(url)
         if (normal.isBlank()) return
         val info = RrfCore.urlInfo(normal)
@@ -242,6 +245,8 @@ class BrowserState(val context: Context) {
             trimmed == "newtab" || trimmed == "t" -> newTab("")
             trimmed == "next" -> cycleTab(1)
             trimmed == "prev" -> cycleTab(-1)
+            trimmed == "reader" -> toggleReader()
+            trimmed == "page" -> Reader.exit(this)
             trimmed == "bookmark" -> toggleBookmark()
             trimmed == "share" -> share(active?.url ?: "")
             trimmed == "cleardata" -> {
@@ -255,6 +260,16 @@ class BrowserState(val context: Context) {
             else -> toast = "Unknown command: $trimmed"
         }
     }
+
+    /** `reader_mode=on` means: a long article opens in reader view on its own. */
+    private fun maybeAutoReader(tab: BrowserTab) {
+        if (!storage.isOn("reader_mode")) return
+        if (tab.url.isBlank() || !tab.url.startsWith("http")) return
+        if (tab.id != activeId) return
+        Reader.open(this, tab, auto = true)
+    }
+
+    fun toggleReader() = Reader.toggle(this)
 
     fun goHome() {
         val tab = active ?: return

@@ -25,5 +25,8 @@ class BrowserTab(
     var group by mutableStateOf(group)
     var pinned by mutableStateOf(false)
     var isPrivate by mutableStateOf(private)
+    /** Reader mode is showing, and this is the page it was opened from. */
+    var reader by mutableStateOf(false)
+    var readerFrom by mutableStateOf("")
     var webView: WebView? = null
 }
