@@ -1,5 +1,7 @@
 # RRF Browser
 
+[![Android CI & Release](https://github.com/4tea7/BLCCD/actions/workflows/android.yml/badge.svg)](https://github.com/4tea7/BLCCD/actions/workflows/android.yml)
+
 **RetroRustFrisbee Browser** — a real Android browser whose logic core is written in
 [Blood](https://github.com/anomalyco/blood) and compiled to a native library.
 
@@ -12,6 +14,13 @@ JNI entry point.
 extensions with working popups · ten themes · a Blood core with 78 tests.</em></p>
 
 ---
+
+## Install
+
+Download `RRF-Browser-3.0.0-arm64-v8a.apk` from the
+[latest release](https://github.com/4tea7/BLCCD/releases) — signed release build,
+arm64, Android 9 (API 28) or newer. `minSdk 28` is not arbitrary: Blood's Android target
+is `aarch64-unknown-linux-android28`.
 
 ## What the Blood core owns
 
