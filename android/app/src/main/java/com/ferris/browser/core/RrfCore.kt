@@ -372,7 +372,7 @@ object RrfCore {
                 host.startsWith("192.168.") || host.startsWith("10.") || host.endsWith(".local")
             val scheme = if (local) "http" else "https"
             val withScheme = "$scheme://$text"
-            return if (withScheme.contains("/", startIndex = scheme.length + 3)) withScheme else "$withScheme/"
+            return if (withScheme.indexOf('/', scheme.length + 3) >= 0) withScheme else "$withScheme/"
         }
 
         fun urlInfo(url: String): UrlInfo {

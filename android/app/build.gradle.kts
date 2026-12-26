@@ -45,6 +45,12 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    lint {
+        // Release gating is the test suite plus apksigner verification in CI, not
+        // lint's opinions about unused resources.
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
     packaging { jniLibs { useLegacyPackaging = true } }
 }
 

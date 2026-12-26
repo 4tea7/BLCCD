@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -139,7 +140,7 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun QuickTile(title: String, subtitle: String, onClick: () -> Unit) {
+private fun RowScope.QuickTile(title: String, subtitle: String, onClick: () -> Unit) {
     val palette = Pal.current
     Box(
         Modifier
